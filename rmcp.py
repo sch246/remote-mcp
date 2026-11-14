@@ -51,7 +51,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.8.0"
+VERSION = "2.0.0"
 IS_WINDOWS = sys.platform.startswith("win")
 HERE = Path(__file__).resolve().parent
 _EFFECTIVE_SCRIPT_PATH: Path = Path(__file__).resolve()
@@ -1067,6 +1067,627 @@ def _resolve_remote_path(raw_path: str, cwd: str | None = None) -> Path:
     return p
 
 
+# ---------------------------------------------------------------------------
+# RMCP v2.0.0 Service Mesh: ServiceRegistry, GossipRouter, HTTP/WS Proxy & Actor
+# ---------------------------------------------------------------------------
+
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_SERVICE_REGISTRY_LOCK = threading.Lock()
+_WS_TUNNELS_LOCK = threading.Lock()
+_WS_TUNNELS: dict[str, dict] = {}
+
+
+def get_services_file() -> Path:
+    override = os.environ.get("RMCP_SERVICES_FILE")
+    if override:
+        p = Path(override).expanduser().resolve()
+    else:
+        p = Path.home() / ".rmcp" / "services.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+class ServiceRegistry:
+    """Manages local L7 service declarations persisted in ~/.rmcp/services.json."""
+
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path or get_services_file()
+
+    def load(self) -> dict:
+        with _SERVICE_REGISTRY_LOCK:
+            if self.path.exists():
+                with contextlib.suppress(Exception):
+                    doc = json.loads(self.path.read_text(encoding="utf-8"))
+                    if isinstance(doc, dict) and isinstance(doc.get("services"), list):
+                        return doc
+            topo = load_topology_state()
+            return {
+                "node_id": topo.get("node_id", ""),
+                "alias": topo.get("alias", ""),
+                "role": "robot",
+                "services": [],
+            }
+
+    def save(self, doc: dict) -> None:
+        with _SERVICE_REGISTRY_LOCK:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            part = self.path.with_suffix(f".part.{os.getpid()}.{threading.get_ident()}")
+            part.write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(part, self.path)
+
+    def register_service(
+        self,
+        name: str,
+        protocol: str,
+        local_endpoint: str,
+        health_path: str = "",
+        tags: list[str] | None = None,
+    ) -> dict:
+        doc = self.load()
+        services = [s for s in doc.get("services", []) if s.get("name") != name]
+        entry: dict = {
+            "name": name,
+            "protocol": protocol,
+            "local_endpoint": local_endpoint,
+            "status": "UNKNOWN",
+        }
+        if health_path:
+            entry["health_path"] = health_path
+        if tags:
+            entry["tags"] = list(tags)
+        services.append(entry)
+        doc["services"] = services
+        self.save(doc)
+        return entry
+
+    def get_service(self, name: str) -> dict | None:
+        doc = self.load()
+        for svc in doc.get("services", []):
+            if svc.get("name") == name:
+                return svc
+        return None
+
+    def list_services(self) -> list[dict]:
+        return list(self.load().get("services", []))
+
+    @staticmethod
+    def probe_service(svc: dict, timeout: float = 1.0) -> str:
+        endpoint = str(svc.get("local_endpoint") or "")
+        host_port = endpoint.split("/", 1)[0]
+        if ":" not in host_port:
+            return "DOWN"
+        host, port_s = host_port.rsplit(":", 1)
+        try:
+            port = int(port_s)
+        except ValueError:
+            return "DOWN"
+        health_path = str(svc.get("health_path") or "")
+        if health_path and svc.get("protocol") == "http":
+            import urllib.request
+            url = f"http://{host}:{port}{health_path if health_path.startswith('/') else '/' + health_path}"
+            try:
+                with urllib.request.urlopen(url, timeout=timeout) as resp:
+                    return "UP" if 200 <= resp.status < 400 else "DOWN"
+            except Exception:
+                return "DOWN"
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return "UP"
+        except OSError:
+            return "DOWN"
+
+    def probe_all(self, timeout: float = 1.0) -> list[dict]:
+        doc = self.load()
+        for svc in doc.get("services", []):
+            svc["status"] = self.probe_service(svc, timeout=timeout)
+        self.save(doc)
+        return list(doc.get("services", []))
+
+    def services_digest(self) -> str:
+        svcs = sorted(
+            (str(s.get("name", "")), str(s.get("protocol", "")), str(s.get("status", "")))
+            for s in self.list_services()
+        )
+        raw = json.dumps(svcs, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:12]
+
+
+class GossipRouter:
+    """Thread-safe active gossip routing table converging on (hop_count, rtt_ms)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seq_no = 0
+        self._hop_to_master = 0
+        self._routes: dict[str, dict] = {}
+
+    def set_hop_to_master(self, hop: int) -> None:
+        with self._lock:
+            self._hop_to_master = int(hop)
+
+    def build_announcement(
+        self,
+        node_id: str,
+        alias: str,
+        link_metrics: dict | None = None,
+        registry: ServiceRegistry | None = None,
+    ) -> dict:
+        reg = registry or ServiceRegistry()
+        with self._lock:
+            self._seq_no += 1
+            return {
+                "node_id": node_id,
+                "alias": alias,
+                "seq_no": self._seq_no,
+                "hop_to_master": self._hop_to_master,
+                "services_digest": reg.services_digest(),
+                "services": [s.get("name") for s in reg.list_services()],
+                "link_metrics": link_metrics or {"rssi_dbm": -50, "rtt_ms": 1.0},
+                "routes": {k: dict(v) for k, v in self._routes.items()},
+            }
+
+    def ingest_gossip(self, self_node_id: str, peer_id: str, announcement: dict, rtt_ms: float = 1.0) -> int:
+        updated = 0
+        now = time.time()
+        with self._lock:
+            # Direct neighbor route
+            cand_direct = {
+                "next_hop_peer": peer_id,
+                "hop_count": 1,
+                "rtt_ms": float(rtt_ms),
+                "seq_no": int(announcement.get("seq_no") or 0),
+                "hop_to_master": int(announcement.get("hop_to_master") or 255),
+                "services_digest": str(announcement.get("services_digest") or ""),
+                "services": list(announcement.get("services") or []),
+                "link_metrics": dict(announcement.get("link_metrics") or {}),
+                "updated_at": now,
+            }
+            if peer_id != self_node_id and self._is_better_route(peer_id, cand_direct):
+                self._routes[peer_id] = cand_direct
+                updated += 1
+
+            # Transitive routes advertised by neighbor
+            for dst_id, r in (announcement.get("routes") or {}).items():
+                if dst_id == self_node_id or dst_id == peer_id:
+                    continue
+                cand = {
+                    "next_hop_peer": peer_id,
+                    "hop_count": int(r.get("hop_count") or 1) + 1,
+                    "rtt_ms": float(rtt_ms) + float(r.get("rtt_ms") or 0.0),
+                    "seq_no": int(r.get("seq_no") or 0),
+                    "hop_to_master": int(r.get("hop_to_master") or 255),
+                    "services_digest": str(r.get("services_digest") or ""),
+                    "services": list(r.get("services") or []),
+                    "updated_at": now,
+                }
+                if self._is_better_route(dst_id, cand):
+                    self._routes[dst_id] = cand
+                    updated += 1
+        return updated
+
+    def _is_better_route(self, dst_id: str, cand: dict) -> bool:
+        cur = self._routes.get(dst_id)
+        if cur is None:
+            return True
+        if cur.get("next_hop_peer") == cand.get("next_hop_peer"):
+            return True
+        c_key = (cand["hop_count"], cand["rtt_ms"])
+        cur_key = (cur["hop_count"], cur["rtt_ms"])
+        return c_key < cur_key
+
+    def resolve_next_hop(self, dst_id: str) -> str | None:
+        with self._lock:
+            entry = self._routes.get(dst_id)
+            return str(entry["next_hop_peer"]) if entry else None
+
+    def snapshot_routes(self) -> dict[str, dict]:
+        with self._lock:
+            return {k: dict(v) for k, v in self._routes.items()}
+
+
+_GOSSIP_ROUTER = GossipRouter()
+
+
+def compute_ws_accept(sec_websocket_key: str) -> str:
+    """RFC 6455 Sec-WebSocket-Accept computation using pure stdlib."""
+    raw = (sec_websocket_key.strip() + _WS_GUID).encode("ascii")
+    return base64.b64encode(hashlib.sha1(raw).digest()).decode("ascii")
+
+
+def ws_encode_frame(payload: bytes, opcode: int = 1, masked: bool = False) -> bytes:
+    """Encode an RFC 6455 WebSocket frame."""
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    length = len(payload)
+    mask_bit = 0x80 if masked else 0x00
+    if length < 126:
+        header.append(mask_bit | length)
+    elif length < 65536:
+        header.append(mask_bit | 126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(mask_bit | 127)
+        header.extend(struct.pack("!Q", length))
+    if not masked:
+        return bytes(header) + payload
+    mask_key = os.urandom(4)
+    header.extend(mask_key)
+    masked_payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+    return bytes(header) + masked_payload
+
+
+def ws_read_frame(sock: socket.socket) -> tuple[int, bytes] | None:
+    """Read a single RFC 6455 WebSocket frame from a blocking socket."""
+    def _recv_exact(n: int) -> bytes | None:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    hdr = _recv_exact(2)
+    if hdr is None:
+        return None
+    b1, b2 = hdr[0], hdr[1]
+    opcode = b1 & 0x0F
+    is_masked = bool(b2 & 0x80)
+    length = b2 & 0x7F
+    if length == 126:
+        ext = _recv_exact(2)
+        if ext is None:
+            return None
+        length = struct.unpack("!H", ext)[0]
+    elif length == 127:
+        ext = _recv_exact(8)
+        if ext is None:
+            return None
+        length = struct.unpack("!Q", ext)[0]
+    mask_key = _recv_exact(4) if is_masked else b""
+    if is_masked and mask_key is None:
+        return None
+    payload = _recv_exact(length) if length > 0 else b""
+    if payload is None:
+        return None
+    if is_masked and mask_key:
+        payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+    return opcode, payload
+
+
+def _parse_service_endpoint(endpoint: str) -> tuple[str, int, str]:
+    if "/" in endpoint:
+        host_port, base_path = endpoint.split("/", 1)
+        base_path = "/" + base_path.lstrip("/")
+    else:
+        host_port, base_path = endpoint, ""
+    if ":" not in host_port:
+        raise ValueError(f"invalid local_endpoint: {endpoint}")
+    host, port_s = host_port.rsplit(":", 1)
+    return host, int(port_s), base_path
+
+
+def _local_http_proxy(params: dict) -> dict:
+    import http.client
+    svc_name = str(params.get("service_name") or "")
+    svc = ServiceRegistry().get_service(svc_name)
+    if not svc:
+        return {
+            "status": 404,
+            "headers": {"Content-Type": "application/json"},
+            "body_b64": base64.b64encode(
+                json.dumps({"error": f"service not found: {svc_name}"}).encode("utf-8")
+            ).decode("ascii"),
+        }
+    host, port, base_path = _parse_service_endpoint(str(svc["local_endpoint"]))
+    req_path = str(params.get("path") or "/")
+    if not req_path.startswith("/"):
+        req_path = "/" + req_path
+    full_path = f"{base_path.rstrip('/')}{req_path}" if base_path else req_path
+    method = str(params.get("method") or "GET").upper()
+    headers = dict(params.get("headers") or {})
+    body = base64.b64decode(params["body_b64"]) if params.get("body_b64") else None
+
+    conn = http.client.HTTPConnection(host, port, timeout=float(params.get("timeout") or 30.0))
+    try:
+        conn.request(method, full_path, body=body, headers=headers)
+        resp = conn.getresponse()
+        resp_body = resp.read()
+        resp_headers = {k: v for k, v in resp.getheaders() if k.lower() not in ("transfer-encoding", "connection")}
+        return {
+            "status": resp.status,
+            "headers": resp_headers,
+            "body_b64": base64.b64encode(resp_body).decode("ascii"),
+        }
+    finally:
+        conn.close()
+
+
+def _local_actor_post(params: dict, require_reply: bool) -> dict:
+    import http.client
+    svc_name = str(params.get("service_name") or "actor-mailbox")
+    svc = ServiceRegistry().get_service(svc_name)
+    if not svc:
+        raise ValueError(f"service not found: {svc_name}")
+    host, port, base_path = _parse_service_endpoint(str(svc["local_endpoint"]))
+    target_path = base_path or "/"
+    payload_obj = dict(params.get("payload") or {})
+    if require_reply and "correlation_id" not in payload_obj:
+        payload_obj["correlation_id"] = str(uuid.uuid4())
+    body = json.dumps(payload_obj).encode("utf-8")
+    conn = http.client.HTTPConnection(host, port, timeout=float(params.get("timeout") or 15.0))
+    try:
+        conn.request("POST", target_path, body=body, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        raw = resp.read()
+        if not require_reply:
+            return {"ok": 200 <= resp.status < 300, "status": resp.status, "accepted": True}
+        parsed = json.loads(raw.decode("utf-8")) if raw else {}
+        return {"ok": 200 <= resp.status < 300, "status": resp.status, "reply": parsed}
+    finally:
+        conn.close()
+
+
+def _local_ws_open(params: dict) -> dict:
+    svc_name = str(params.get("service_name") or "")
+    svc = ServiceRegistry().get_service(svc_name)
+    if not svc:
+        raise ValueError(f"service not found: {svc_name}")
+    host, port, base_path = _parse_service_endpoint(str(svc["local_endpoint"]))
+    ws_path = str(params.get("path") or base_path or "/")
+    tunnel_id = str(params.get("tunnel_id") or uuid.uuid4())
+
+    sock = socket.create_connection((host, port), timeout=10.0)
+    ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+    req = (
+        f"GET {ws_path} HTTP/1.1\r\n"
+        f"Host: {host}:{port}\r\n"
+        f"Upgrade: websocket\r\n"
+        f"Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {ws_key}\r\n"
+        f"Sec-WebSocket-Version: 13\r\n\r\n"
+    ).encode("ascii")
+    sock.sendall(req)
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            sock.close()
+            raise ConnectionError("upstream closed during ws handshake")
+        buf += chunk
+    if b"101" not in buf.split(b"\r\n", 1)[0]:
+        sock.close()
+        raise ConnectionError(f"upstream rejected ws upgrade: {buf.decode('utf-8', errors='replace')}")
+
+    entry = {
+        "sock": sock,
+        "inbox": [],
+        "lock": threading.Lock(),
+        "closed": False,
+    }
+    with _WS_TUNNELS_LOCK:
+        _WS_TUNNELS[tunnel_id] = entry
+
+    def _reader() -> None:
+        try:
+            sock.settimeout(None)
+            while not entry["closed"]:
+                frame = ws_read_frame(sock)
+                if frame is None:
+                    break
+                opcode, payload = frame
+                if opcode == 8:
+                    break
+                with entry["lock"]:
+                    entry["inbox"].append({
+                        "opcode": opcode,
+                        "payload_b64": base64.b64encode(payload).decode("ascii"),
+                    })
+        except Exception:
+            pass
+        finally:
+            entry["closed"] = True
+
+    threading.Thread(target=_reader, daemon=True).start()
+    return {"ok": True, "tunnel_id": tunnel_id}
+
+
+def _local_ws_frame(params: dict) -> dict:
+    tunnel_id = str(params.get("tunnel_id") or "")
+    with _WS_TUNNELS_LOCK:
+        entry = _WS_TUNNELS.get(tunnel_id)
+    if not entry:
+        raise KeyError(f"unknown ws tunnel: {tunnel_id}")
+    if params.get("payload_b64"):
+        opcode = int(params.get("opcode") or 1)
+        payload = base64.b64decode(params["payload_b64"])
+        entry["sock"].sendall(ws_encode_frame(payload, opcode=opcode, masked=True))
+    with entry["lock"]:
+        frames = list(entry["inbox"])
+        entry["inbox"].clear()
+    return {"ok": True, "tunnel_id": tunnel_id, "frames": frames, "closed": entry["closed"]}
+
+
+def _local_ws_close(params: dict) -> dict:
+    tunnel_id = str(params.get("tunnel_id") or "")
+    with _WS_TUNNELS_LOCK:
+        entry = _WS_TUNNELS.pop(tunnel_id, None)
+    if entry:
+        entry["closed"] = True
+        with contextlib.suppress(Exception):
+            entry["sock"].close()
+    return {"ok": True, "tunnel_id": tunnel_id}
+
+
+class MeshGatewayHandler(BaseHTTPRequestHandler):
+    """Local L7 Mesh Gateway serving /mesh/<target_node>/<service_name>/<rest_path>."""
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+    def _parse_mesh_path(self) -> tuple[str, str, str] | None:
+        raw_path = self.path.split("?", 1)[0]
+        query = ("?" + self.path.split("?", 1)[1]) if "?" in self.path else ""
+        if not raw_path.startswith("/mesh/"):
+            return None
+        parts = raw_path[len("/mesh/"):].split("/", 2)
+        if len(parts) < 2 or not parts[0] or not parts[1]:
+            return None
+        target_node = parts[0]
+        service_name = parts[1]
+        rest = ("/" + parts[2]) if len(parts) == 3 else "/"
+        return target_node, service_name, rest + query
+
+    def _handle_http_proxy(self, method: str) -> None:
+        parsed = self._parse_mesh_path()
+        if not parsed:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        target_node, service_name, rest_path = parsed
+
+        # WebSocket Upgrade on GET
+        if method == "GET" and self.headers.get("Upgrade", "").lower() == "websocket":
+            self._handle_ws_tunnel(target_node, service_name, rest_path)
+            return
+
+        content_len = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(content_len) if content_len > 0 else b""
+        fwd_headers = {
+            k: v for k, v in self.headers.items()
+            if k.lower() not in ("host", "content-length", "connection", "transfer-encoding")
+        }
+        env = {
+            "dst": target_node,
+            "action": "http_proxy",
+            "params": {
+                "service_name": service_name,
+                "method": method,
+                "path": rest_path,
+                "headers": fwd_headers,
+                "body_b64": base64.b64encode(body).decode("ascii") if body else "",
+            },
+            "_local_origin": True,
+        }
+        resp_env = route_envelope(env)
+        if not resp_env.get("ok"):
+            err_bytes = json.dumps({"error": resp_env.get("error", "mesh_route_failed")}).encode("utf-8")
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(err_bytes)))
+            self.end_headers()
+            self.wfile.write(err_bytes)
+            return
+
+        res = resp_env.get("result") or {}
+        status = int(res.get("status") or 200)
+        resp_body = base64.b64decode(res.get("body_b64") or "")
+        self.send_response(status)
+        for hk, hv in (res.get("headers") or {}).items():
+            if hk.lower() != "content-length":
+                self.send_header(hk, hv)
+        self.send_header("Content-Length", str(len(resp_body)))
+        self.end_headers()
+        if resp_body:
+            self.wfile.write(resp_body)
+
+    def _handle_ws_tunnel(self, target_node: str, service_name: str, rest_path: str) -> None:
+        ws_key = self.headers.get("Sec-WebSocket-Key", "")
+        accept_val = compute_ws_accept(ws_key)
+        tunnel_id = str(uuid.uuid4())
+        open_env = route_envelope({
+            "dst": target_node,
+            "action": "ws_open",
+            "params": {"service_name": service_name, "path": rest_path, "tunnel_id": tunnel_id},
+            "_local_origin": True,
+        })
+        if not open_env.get("ok"):
+            self.send_response(502)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept_val)
+        self.end_headers()
+
+        stop_evt = threading.Event()
+
+        def _poll_downstream() -> None:
+            while not stop_evt.is_set():
+                res = route_envelope({
+                    "dst": target_node,
+                    "action": "ws_frame",
+                    "params": {"tunnel_id": tunnel_id},
+                    "_local_origin": True,
+                })
+                if not res.get("ok"):
+                    break
+                r = res.get("result") or {}
+                for f in r.get("frames") or []:
+                    raw = base64.b64decode(f["payload_b64"])
+                    self.connection.sendall(ws_encode_frame(raw, opcode=int(f["opcode"]), masked=False))
+                if r.get("closed"):
+                    break
+                time.sleep(0.05)
+
+        t = threading.Thread(target=_poll_downstream, daemon=True)
+        t.start()
+        try:
+            while not stop_evt.is_set():
+                frame = ws_read_frame(self.connection)
+                if frame is None or frame[0] == 8:
+                    break
+                opcode, payload = frame
+                route_envelope({
+                    "dst": target_node,
+                    "action": "ws_frame",
+                    "params": {
+                        "tunnel_id": tunnel_id,
+                        "opcode": opcode,
+                        "payload_b64": base64.b64encode(payload).decode("ascii"),
+                    },
+                    "_local_origin": True,
+                })
+        except Exception:
+            pass
+        finally:
+            stop_evt.set()
+            with contextlib.suppress(Exception):
+                route_envelope({
+                    "dst": target_node,
+                    "action": "ws_close",
+                    "params": {"tunnel_id": tunnel_id},
+                    "_local_origin": True,
+                })
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._handle_http_proxy("GET")
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._handle_http_proxy("POST")
+
+    def do_PUT(self) -> None:  # noqa: N802
+        self._handle_http_proxy("PUT")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._handle_http_proxy("DELETE")
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        self._handle_http_proxy("PATCH")
+
+
+def start_mesh_gateway(port: int = 17777, host: str = "127.0.0.1") -> ThreadingHTTPServer:
+    srv = ThreadingHTTPServer((host, port), MeshGatewayHandler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
 def execute_local_action(action: str, params: dict, origin: dict | None = None) -> dict:
     """Execute a router envelope action on THIS machine."""
     state = load_topology_state()
@@ -1457,6 +2078,32 @@ def execute_local_action(action: str, params: dict, origin: dict | None = None) 
 
         threading.Thread(target=_do_shutdown, daemon=True).start()
         return {"ok": True, "pid": os.getpid(), "exit_in_seconds": delay}
+
+    if action == "gossip_exchange":
+        peer_id = str(params.get("from_node_id") or "")
+        ann = params.get("announcement") or {}
+        rtt_ms = float(params.get("rtt_ms") or 1.0)
+        if peer_id and isinstance(ann, dict):
+            _GOSSIP_ROUTER.ingest_gossip(state["node_id"], peer_id, ann, rtt_ms=rtt_ms)
+        return _GOSSIP_ROUTER.build_announcement(state["node_id"], state["alias"])
+
+    if action == "http_proxy":
+        return _local_http_proxy(params)
+
+    if action == "actor_tell":
+        return _local_actor_post(params, require_reply=False)
+
+    if action == "actor_ask":
+        return _local_actor_post(params, require_reply=True)
+
+    if action == "ws_open":
+        return _local_ws_open(params)
+
+    if action == "ws_frame":
+        return _local_ws_frame(params)
+
+    if action == "ws_close":
+        return _local_ws_close(params)
 
     raise ValueError(f"unknown action: {action}")
 
@@ -3252,6 +3899,7 @@ def run_http_listener(
     relay_ports: str = "",
     script_path_override: str = "",
     standby_if_busy: bool = False,
+    mesh_port: int = 0,
 ) -> None:
     global _EFFECTIVE_SCRIPT_PATH, _LISTENER_HOST, _RUNTIME_RELAY_POLICY
     if script_path_override:
@@ -3307,12 +3955,15 @@ def run_http_listener(
 
     state = load_router_state()
     rpol = get_effective_relay_policy(state)
+    mesh_srv = start_mesh_gateway(port=mesh_port, host="127.0.0.1") if mesh_port > 0 else None
     if sys.stdout is not None:
         print(
             f"[rmcp] node={state['node_id']} alias={state['alias']} v{VERSION} ({CODE_HASH})",
             flush=True,
         )
         print(f"[rmcp] listening on http://{host}:{port} (relay={rpol['mode']})", flush=True)
+        if mesh_srv is not None:
+            print(f"[rmcp] mesh gateway on http://127.0.0.1:{mesh_port}/mesh/<node>/<service>/", flush=True)
         print(f"[rmcp] token: {tok}", flush=True)
     try:
         while get_active_listen_ports():
@@ -3503,6 +4154,8 @@ _MGMT_COMMANDS = {
     "spawn",
     "kill",
     "shutdown",
+    "services",
+    "service-register",
 }
 
 
@@ -4241,6 +4894,23 @@ def _handle_mgmt_command(cmd: str, args: list[str], explicit_to: str = "") -> in
 
     state = load_router_state()
 
+    if cmd == "services":
+        do_probe, _, args = _pop_flag(args, "--probe", False)
+        reg = ServiceRegistry()
+        svcs = reg.probe_all() if do_probe else reg.list_services()
+        print(json.dumps({"ok": True, "services": svcs, "digest": reg.services_digest()}, indent=2, ensure_ascii=False))
+        return 0
+
+    if cmd == "service-register":
+        if len(args) < 3:
+            sys.stderr.write("Usage: rmcp :service-register <name> <protocol> <local_endpoint> [health_path]\n")
+            return 2
+        name, protocol, local_endpoint = args[0], args[1], args[2]
+        health_path = args[3] if len(args) > 3 else ""
+        entry = ServiceRegistry().register_service(name, protocol, local_endpoint, health_path=health_path)
+        print(json.dumps({"ok": True, "service": entry}, indent=2, ensure_ascii=False))
+        return 0
+
     if cmd == "local":
         if not args:
             sys.stderr.write("Usage: rmcp :local <command...>\n")
@@ -4472,8 +5142,10 @@ def _handle_mgmt_command(cmd: str, args: list[str], explicit_to: str = "") -> in
         _, allow_relay_s, args = _pop_flag(args, "--allow-relay", True)
         _, relay_ports_s, args = _pop_flag(args, "--relay-ports", True)
         _, script_override_s, args = _pop_flag(args, "--script-path", True)
+        _, mesh_port_s, args = _pop_flag(args, "--mesh-port", True)
         host = host_s or "0.0.0.0"
         port = int(port_s) if port_s else 7777
+        mesh_port = int(mesh_port_s) if mesh_port_s else 0
         if script_override_s:
             global _EFFECTIVE_SCRIPT_PATH
             _EFFECTIVE_SCRIPT_PATH = Path(script_override_s).resolve()
@@ -4490,6 +5162,8 @@ def _handle_mgmt_command(cmd: str, args: list[str], explicit_to: str = "") -> in
             child_args.extend(["--relay-ports", relay_ports_s])
         if script_override_s:
             child_args.extend(["--script-path", script_override_s])
+        if mesh_port > 0:
+            child_args.extend(["--mesh-port", str(mesh_port)])
         if standby_busy:
             child_args.append("--standby-if-busy")
         if is_wd:
@@ -4521,6 +5195,7 @@ def _handle_mgmt_command(cmd: str, args: list[str], explicit_to: str = "") -> in
                 relay_ports=relay_ports_s,
                 script_path_override=script_override_s,
                 standby_if_busy=standby_busy,
+                mesh_port=mesh_port,
             )
         return 0
 

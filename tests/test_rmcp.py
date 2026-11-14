@@ -703,7 +703,7 @@ class BlueGreenUpgradeAndReclaimTest(unittest.TestCase):
 
             # Create an "older" v0.7.5 copy of rmcp.py with a distinct CODE_HASH
             raw_src = Path(RMCP_SCRIPT).read_text(encoding="utf-8")
-            old_src = raw_src.replace('VERSION = "0.8.0"', 'VERSION = "0.7.5"', 1)
+            old_src = raw_src.replace(f'VERSION = "{rmcp.VERSION}"', 'VERSION = "0.7.5"', 1)
             agent_py = install_dir / "agent.py"
             agent_py.write_text(old_src, encoding="utf-8")
             (install_dir / "agent.token").write_text(srv_tok, encoding="utf-8")
@@ -894,7 +894,7 @@ class TwoTierBlindRelayTest(unittest.TestCase):
             old_src = (
                 Path(RMCP_SCRIPT)
                 .read_text(encoding="utf-8")
-                .replace('VERSION = "0.8.0"', 'VERSION = "0.7.5"', 1)
+                .replace(f'VERSION = "{rmcp.VERSION}"', 'VERSION = "0.7.5"', 1)
                 .replace('was_e2e = "e2e" in env', "was_e2e = False", 1)
             )
             unreg_script = unreg_install / "agent.py"
