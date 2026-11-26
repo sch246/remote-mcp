@@ -279,6 +279,10 @@ def _seen_file() -> Path:
     return get_state_dir() / "seen_pkts.json"
 
 
+def _listener_file() -> Path:
+    return get_state_dir() / "listener.json"
+
+
 def _normalize_path_key(p: Path) -> str:
     try:
         s = str(p.resolve())
@@ -2966,7 +2970,9 @@ def _learn_route(dst: str, next_hop_alias: str, resp: dict) -> None:
             return
         prev_route = state["routes"].get(dst) or {}
         prev_plat = prev_route.get("platform", "")
-        is_explicit = prev_route.get("explicit", False)
+        is_explicit = bool(
+            prev_route.get("explicit", False) and prev_route.get("next_hop") == next_hop_alias
+        )
         state["routes"][dst] = {
             "next_hop": next_hop_alias,
             "path": resp.get("via") or [],
@@ -2976,6 +2982,103 @@ def _learn_route(dst: str, next_hop_alias: str, resp: dict) -> None:
             "explicit": is_explicit,
         }
         save_topology_state(state)
+
+
+def _is_loopback_url(url: str) -> bool:
+    if not url:
+        return False
+    parsed = urllib.parse.urlsplit(url.strip())
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_same_node_hub_peer(peer: dict, my_id: str) -> bool:
+    return (
+        peer.get("type") == "http"
+        and _is_loopback_url(str(peer.get("url") or ""))
+        and bool(my_id)
+        and peer.get("node_id") == my_id
+    )
+
+
+def _find_local_hub_peer(state: dict) -> tuple[str, dict] | None:
+    """Locate a running same-node HTTP listener so CLI / stdio-hop can use its in-memory reverse sessions."""
+    if get_active_listen_ports():
+        return None
+    my_id = str(state.get("node_id") or "")
+    for p_alias, p_cfg in (state.get("peers") or {}).items():
+        if _is_same_node_hub_peer(p_cfg, my_id):
+            return p_alias, p_cfg
+    lf = _listener_file()
+    if lf.exists():
+        with contextlib.suppress(Exception):
+            raw = json.loads(lf.read_text(encoding="utf-8"))
+            pid = int(raw.get("pid") or 0)
+            ports = [int(p) for p in (raw.get("ports") or []) if int(p) > 0]
+            l_nid = str(raw.get("node_id") or "")
+            if ports and pid > 0 and pid != os.getpid() and (not l_nid or l_nid == my_id) and _is_pid_running(pid):
+                return "__local_hub__", {
+                    "alias": "local-hub",
+                    "type": "http",
+                    "url": f"http://127.0.0.1:{ports[0]}",
+                    "token": load_or_create_daemon_token(),
+                    "node_id": my_id,
+                }
+    return None
+
+
+def _query_local_hub_reverse_peers(hub_peer: dict) -> dict[str, dict]:
+    probe_env = {
+        "v": 1,
+        "pkt_id": str(uuid.uuid4()),
+        "ttl": 2,
+        "src": str(hub_peer.get("node_id") or ""),
+        "dst": "self",
+        "via": [],
+        "via_ids": [],
+        "action": "peers_list",
+        "params": {},
+    }
+    resp = send_via_http(hub_peer, probe_env, timeout=2.0)
+    if resp.get("ok") and isinstance(resp.get("result"), dict):
+        rp = resp["result"].get("reverse_peers")
+        if isinstance(rp, dict):
+            return rp
+    return {}
+
+
+def _match_reverse_peer_info(rev_peers: dict[str, dict], target: str) -> str | None:
+    if not target or not rev_peers:
+        return None
+    for alias, info in rev_peers.items():
+        if target in (alias, info.get("alias"), info.get("node_id"), info.get("hostname")):
+            return alias
+    return None
+
+
+def _delegate_to_local_hub(
+    hub_peer: dict,
+    env: dict,
+    timeout: float,
+    dst_override: str | None = None,
+    reverse_only: bool = False,
+) -> dict:
+    """Delegate an envelope to this node's own --listen daemon without adding a duplicate node_id hop."""
+    hub_env = {k: v for k, v in env.items() if k != "_local_origin"}
+    # Always mint a fresh pkt_id for same-node handoff so shared seen_pkts.json never drops it as a duplicate.
+    hub_env["pkt_id"] = str(uuid.uuid4())
+    if dst_override is not None:
+        hub_env["dst"] = dst_override
+    if reverse_only:
+        hub_env["_reverse_only"] = True
+    return send_via_http(hub_peer, hub_env, timeout=timeout)
 
 
 def _get_local_node_secret() -> str:
@@ -3017,6 +3120,7 @@ def route_envelope(env: dict, timeout: float = 120.0) -> dict:
             timeout = min(timeout, max(1.5, float(env["hop_timeout"])))
     pkt_id = str(env.get("pkt_id") or uuid.uuid4())
     is_local_origin = bool(env.pop("_local_origin", False))
+    reverse_only = bool(env.pop("_reverse_only", False))
     if not is_local_origin and mark_packet_seen(pkt_id):
         return {"ok": False, "error": "duplicate_packet_dropped", "loop": True}
 
@@ -3148,31 +3252,70 @@ def route_envelope(env: dict, timeout: float = 120.0) -> dict:
             ad_hoc_peer = {"alias": dst or clean_base, "type": "http", "url": clean_base, "token": ""}
             return send_via_http(ad_hoc_peer, clean_fwd, timeout=timeout)
 
-    # 3. Direct Reverse-Connected Peer match?
+    errors: list[str] = []
+    tried_hops: set[str] = set()
+    local_hub = None if untrusted_relay else _find_local_hub_peer(state)
+    _hub_rev_cache: list[dict[str, dict] | None] = [None]
+
+    def _get_hub_rev_peers() -> dict[str, dict]:
+        if local_hub is None:
+            return {}
+        if _hub_rev_cache[0] is None:
+            _hub_rev_cache[0] = _query_local_hub_reverse_peers(local_hub[1])
+        return _hub_rev_cache[0] or {}
+
+    # 3. Direct Reverse-Connected Peer match (in-process or via this node's --listen daemon)?
     rev_sess = _find_reverse_session(dst)
     if rev_sess is not None:
-        return send_via_reverse(rev_sess, {**fwd_env, "dst": "self"}, timeout=timeout)
+        tried_hops.add(rev_sess.alias)
+        resp = send_via_reverse(rev_sess, {**fwd_env, "dst": "self"}, timeout=timeout)
+        if resp.get("ok") or resp.get("reached_dst"):
+            return resp
+        errors.append(f"rev/{rev_sess.alias}: {resp.get('error', 'unreachable')}")
+    elif local_hub is not None:
+        matched_rev = _match_reverse_peer_info(_get_hub_rev_peers(), dst)
+        if matched_rev is not None:
+            tried_hops.add(matched_rev)
+            resp = _delegate_to_local_hub(local_hub[1], env, timeout=timeout)
+            if resp.get("ok") or resp.get("reached_dst"):
+                return resp
+            errors.append(f"local-hub/{matched_rev}: {resp.get('error', 'unreachable')}")
 
     # 4. Direct Outbound Peer match?
-    for p_alias, p_cfg in peers.items():
-        if _peer_matches_target(p_alias, p_cfg, dst):
-            if _peer_in_via(p_alias, p_cfg, via_ids):
-                return {"ok": False, "error": "target peer already in via path"}
-            return _send_to_peer(p_alias, p_cfg, {**fwd_env, "dst": "self"}, timeout=timeout)
+    if not reverse_only:
+        for p_alias, p_cfg in peers.items():
+            if _peer_matches_target(p_alias, p_cfg, dst):
+                if _is_same_node_hub_peer(p_cfg, my_id):
+                    if not get_active_listen_ports():
+                        return _delegate_to_local_hub(
+                            p_cfg,
+                            env,
+                            timeout=timeout,
+                            dst_override="self",
+                        )
+                    continue
+                if _peer_in_via(p_alias, p_cfg, via_ids):
+                    return {"ok": False, "error": "target peer already in via path"}
+                return _send_to_peer(p_alias, p_cfg, {**fwd_env, "dst": "self"}, timeout=timeout)
 
     # 5. Cached Multi-Hop Route (Unicast fast path — zero broadcast!)
     routes: dict[str, dict] = state.get("routes") or {}
     cached = routes.get(dst)
-    tried_hops: set[str] = set()
     if cached:
         nh = cached.get("next_hop", "")
-        if nh in peers and not _peer_in_via(nh, peers[nh], via_ids):
+        if (
+            not reverse_only
+            and nh in peers
+            and not _peer_in_via(nh, peers[nh], via_ids)
+            and not _is_same_node_hub_peer(peers[nh], my_id)
+        ):
             tried_hops.add(nh)
             resp = _send_to_peer(nh, peers[nh], fwd_env, timeout=timeout)
             if resp.get("ok") or resp.get("reached_dst"):
                 if not untrusted_relay:
                     _learn_route(dst, nh, resp)
                 return resp
+            errors.append(f"{nh}: {resp.get('error', 'unreachable')}")
             # Otherwise dynamically learned route is stale; evict and fall through to discovery flood
             if not cached.get("explicit") and not untrusted_relay:
                 with _STATE_LOCK:
@@ -3188,21 +3331,39 @@ def route_envelope(env: dict, timeout: float = 120.0) -> dict:
                     if not untrusted_relay:
                         _learn_route(dst, nh, resp)
                     return resp
+                errors.append(f"rev/{nh}: {resp.get('error', 'unreachable')}")
+            elif local_hub is not None and _match_reverse_peer_info(_get_hub_rev_peers(), nh):
+                tried_hops.add(nh)
+                resp = _delegate_to_local_hub(local_hub[1], env, timeout=timeout)
+                if resp.get("ok") or resp.get("reached_dst"):
+                    if not untrusted_relay:
+                        _learn_route(dst, nh, resp)
+                    return resp
+                errors.append(f"local-hub/{nh}: {resp.get('error', 'unreachable')}")
 
     if untrusted_relay:
         return {"ok": False, "error": f"no registered peer or route for '{dst}' on relay"}
 
     # 6. Controlled Flood Discovery across remaining neighbors (anti-storm protected; trusted callers only)
     flood_timeout = min(timeout, 6.0) if env.get("action") == "ping" else min(timeout, 15.0)
-    errors: list[str] = []
-    for p_alias, p_cfg in peers.items():
-        if p_alias in tried_hops or _peer_in_via(p_alias, p_cfg, via_ids):
-            continue
-        resp = _send_to_peer(p_alias, p_cfg, {**fwd_env, "hop_timeout": max(1.5, flood_timeout - 1.0)}, timeout=flood_timeout)
-        if resp.get("ok") or resp.get("reached_dst"):
-            _learn_route(dst, p_alias, resp)
-            return resp
-        errors.append(f"{p_alias}: {resp.get('error', 'unreachable')}")
+    if not reverse_only:
+        for p_alias, p_cfg in peers.items():
+            if (
+                p_alias in tried_hops
+                or _peer_in_via(p_alias, p_cfg, via_ids)
+                or _is_same_node_hub_peer(p_cfg, my_id)
+            ):
+                continue
+            resp = _send_to_peer(
+                p_alias,
+                p_cfg,
+                {**fwd_env, "hop_timeout": max(1.5, flood_timeout - 1.0)},
+                timeout=flood_timeout,
+            )
+            if resp.get("ok") or resp.get("reached_dst"):
+                _learn_route(dst, p_alias, resp)
+                return resp
+            errors.append(f"{p_alias}: {resp.get('error', 'unreachable')}")
 
     with _REV_LOCK:
         rev_candidates = list(_REV_PEERS.values())
@@ -3216,6 +3377,23 @@ def route_envelope(env: dict, timeout: float = 120.0) -> dict:
             _learn_route(dst, rs.alias, resp)
             return resp
         errors.append(f"rev/{rs.alias}: {resp.get('error', 'unreachable')}")
+
+    if not reverse_only and local_hub is not None:
+        hub_revs = _get_hub_rev_peers()
+        has_untried_rev = any(
+            r_alias not in tried_hops and (r_info.get("node_id") or "") not in via_ids
+            for r_alias, r_info in hub_revs.items()
+        )
+        if has_untried_rev:
+            resp = _delegate_to_local_hub(
+                local_hub[1],
+                {**env, "hop_timeout": max(1.5, flood_timeout - 1.0)},
+                timeout=flood_timeout,
+                reverse_only=True,
+            )
+            if resp.get("ok") or resp.get("reached_dst"):
+                return resp
+            errors.append(f"local-hub/rev: {resp.get('error', 'unreachable')}")
 
     detail = "; ".join(errors) if errors else "no reachable neighbors"
     return {"ok": False, "error": f"no route to '{dst}' ({detail})"}
@@ -3494,6 +3672,30 @@ def _can_bind_exclusive(host: str, port: int) -> bool:
             s.close()
 
 
+def _sync_listener_state() -> None:
+    lf = _listener_file()
+    ports = get_active_listen_ports()
+    if ports:
+        with contextlib.suppress(Exception):
+            topo = load_topology_state()
+            _atomic_write_json(
+                lf,
+                {
+                    "pid": os.getpid(),
+                    "host": _LISTENER_HOST,
+                    "ports": ports,
+                    "node_id": topo.get("node_id", ""),
+                    "updated_at": int(time.time()),
+                },
+            )
+    else:
+        with contextlib.suppress(Exception):
+            if lf.exists():
+                cur = json.loads(lf.read_text(encoding="utf-8"))
+                if int(cur.get("pid") or 0) == os.getpid():
+                    lf.unlink(missing_ok=True)
+
+
 def _bind_listener_port(host: str, port: int, token: str) -> ExclusiveThreadingHTTPServer:
     p = int(port)
     with _LISTEN_LOCK:
@@ -3509,7 +3711,8 @@ def _bind_listener_port(host: str, port: int, token: str) -> ExclusiveThreadingH
         )
         t.start()
         _LISTENERS[p] = (srv, t)
-        return srv
+    _sync_listener_state()
+    return srv
 
 
 def _close_listener_port(port: int) -> bool:
@@ -3525,6 +3728,7 @@ def _close_listener_port(port: int) -> bool:
         srv.server_close()
     with contextlib.suppress(Exception):
         t.join(timeout=2.0)
+    _sync_listener_state()
     return True
 
 
@@ -4983,6 +5187,11 @@ def _handle_mgmt_command(cmd: str, args: list[str], explicit_to: str = "") -> in
                 return 1
             print(json.dumps(resp, indent=2, ensure_ascii=False))
             return 0
+        local_revs = list_reverse_peers()
+        if not local_revs:
+            hub_info = _find_local_hub_peer(state)
+            if hub_info is not None:
+                local_revs = _query_local_hub_reverse_peers(hub_info[1])
         summary = {
             "version": VERSION,
             "code_hash": CODE_HASH,
@@ -4997,6 +5206,7 @@ def _handle_mgmt_command(cmd: str, args: list[str], explicit_to: str = "") -> in
                 for k, v in (state.get("peers") or {}).items()
             },
             "routes": state.get("routes") or {},
+            "reverse_peers": local_revs,
             "cwds": state.get("cwds") or {},
         }
         print(json.dumps(summary, indent=2, ensure_ascii=False))
