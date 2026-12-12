@@ -25,6 +25,13 @@ from tests import mock_agent  # noqa: E402
 RMCP_SCRIPT = str(ROOT_DIR / "rmcp.py")
 
 
+def standalone_script():
+    """Copied fixtures need a complete script, even for a modular client."""
+    if hasattr(rmcp, '_artifact_bytes'):
+        return rmcp._artifact_bytes().decode('utf-8')
+    return Path(RMCP_SCRIPT).read_text(encoding='utf-8')
+
+
 def run_cli(
     state_dir: Path,
     *args: str,
@@ -702,7 +709,7 @@ class BlueGreenUpgradeAndReclaimTest(unittest.TestCase):
             srv_tok = "upgrade-secret-token-888"
 
             # Create an "older" v0.7.5 copy of rmcp.py with a distinct CODE_HASH
-            raw_src = Path(RMCP_SCRIPT).read_text(encoding="utf-8")
+            raw_src = standalone_script()
             old_src = raw_src.replace(f'VERSION = "{rmcp.VERSION}"', 'VERSION = "0.7.5"', 1)
             agent_py = install_dir / "agent.py"
             agent_py.write_text(old_src, encoding="utf-8")
@@ -892,8 +899,7 @@ class TwoTierBlindRelayTest(unittest.TestCase):
 
             # Prepare Unregistered HTTP target as pre-0.8.0 (no `e2e` support) to verify downgrade rejection!
             old_src = (
-                Path(RMCP_SCRIPT)
-                .read_text(encoding="utf-8")
+                standalone_script()
                 .replace(f'VERSION = "{rmcp.VERSION}"', 'VERSION = "0.7.5"', 1)
                 .replace('was_e2e = "e2e" in env', "was_e2e = False", 1)
             )
@@ -1041,7 +1047,7 @@ class TwoTierBlindRelayTest(unittest.TestCase):
                 unreg8_install = base / "unreg8_install"
                 unreg8_install.mkdir(parents=True, exist_ok=True)
                 unreg8_script = unreg8_install / "agent.py"
-                unreg8_script.write_text(Path(RMCP_SCRIPT).read_text(encoding="utf-8") + "\n# slightly-older-build\n", encoding="utf-8")
+                unreg8_script.write_text(standalone_script() + "\n# slightly-older-build\n", encoding="utf-8")
                 (unreg8_install / "agent.token").write_text(k_unreg, encoding="utf-8")
                 procs.append(
                     _spawn_daemon(

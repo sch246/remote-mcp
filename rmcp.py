@@ -73,11 +73,15 @@ FRAME_REQ_PREFIX = "RMCP_ENV:"
 FRAME_RES_PREFIX = "RMCP_RES:"
 
 
+def _artifact_bytes():
+    return Path(__file__).resolve().read_bytes()
+
+
 def compute_code_hash(path: Path | None = None) -> str:
     """Compute LF-normalized SHA-256[:12] of script bytes (non-recursive runtime self-hash)."""
     target = path or Path(__file__).resolve()
     with contextlib.suppress(Exception):
-        raw = target.read_bytes().replace(b"\r\n", b"\n")
+        raw = (_artifact_bytes() if target.resolve() == Path(__file__).resolve() else target.read_bytes()).replace(b"\r\n", b"\n")
         return hashlib.sha256(raw).hexdigest()[:12]
     return "unknown"
 
@@ -1252,7 +1256,16 @@ def _build_shell_exec_plan(
     return (cmd_argv, False, None, strip_marker_nl)
 
 
-def _run_local_exec(
+# BEGIN src/execution.py
+"""Own process I/O, cleanup and result classification; shell planning is injected."""
+import contextlib
+import os
+from pathlib import Path
+import secrets
+import subprocess
+
+def run_local_exec(
+    plan, is_windows,
     command: str,
     cwd: str | None = None,
     timeout: float | None = None,
@@ -1273,9 +1286,9 @@ def _run_local_exec(
     tmp_files: list[Path] = []
 
     stage = "prepare"
-    actual_shell = shell or ("cmd" if IS_WINDOWS else "sh")
+    actual_shell = shell or ("cmd" if is_windows else "sh")
     try:
-        popen_cmd, use_shell, stdin_bytes, strip_marker_nl = _build_shell_exec_plan(
+        popen_cmd, use_shell, stdin_bytes, strip_marker_nl = plan(
             command=command,
             shell=shell,
             shell_spec=shell_spec,
@@ -1344,6 +1357,18 @@ def _run_local_exec(
         "process_state": "direct_child_stopped" if timed_out else "exited",
         "timed_out": timed_out,
     }
+
+# END src/execution.py
+
+
+def _run_local_exec(
+    command: str,
+    cwd: str | None = None,
+    timeout: float | None = None,
+    shell: str | None = None,
+    shell_spec: dict | None = None,
+) -> dict:
+    return run_local_exec(_build_shell_exec_plan, IS_WINDOWS, command, cwd, timeout, shell, shell_spec)
 
 
 def _resolve_remote_path(raw_path: str, cwd: str | None = None) -> Path:
@@ -1903,23 +1928,31 @@ class MeshGatewayHandler(BaseHTTPRequestHandler):
 
         stop_evt = threading.Event()
 
-        def _poll_downstream() -> None:
-            while not stop_evt.is_set():
+        # Both polling and sending drain the upstream inbox. Serialize the
+        # exchange through delivery so a later batch cannot overtake it.
+        exchange_lock = threading.Lock()
+
+        def exchange(**params) -> bool:
+            with exchange_lock:
+                if stop_evt.is_set():
+                    return False
                 res = route_envelope({
                     "dst": target_node,
                     "action": "ws_frame",
-                    "params": {"tunnel_id": tunnel_id},
+                    "params": {"tunnel_id": tunnel_id, **params},
                     "_local_origin": True,
                 })
                 if not res.get("ok"):
-                    break
-                r = res.get("result") or {}
-                for f in r.get("frames") or []:
-                    raw = base64.b64decode(f["payload_b64"])
-                    self.connection.sendall(ws_encode_frame(raw, opcode=int(f["opcode"]), masked=False))
-                if r.get("closed"):
-                    break
-                time.sleep(0.05)
+                    return False
+                result = res.get("result") or {}
+                for frame in result.get("frames") or []:
+                    raw = base64.b64decode(frame["payload_b64"])
+                    self.connection.sendall(ws_encode_frame(raw, opcode=int(frame["opcode"]), masked=False))
+                return not result.get("closed")
+
+        def _poll_downstream() -> None:
+            while exchange() and not stop_evt.wait(0.05):
+                pass
 
         t = threading.Thread(target=_poll_downstream, daemon=True)
         t.start()
@@ -1929,16 +1962,8 @@ class MeshGatewayHandler(BaseHTTPRequestHandler):
                 if frame is None or frame[0] == 8:
                     break
                 opcode, payload = frame
-                route_envelope({
-                    "dst": target_node,
-                    "action": "ws_frame",
-                    "params": {
-                        "tunnel_id": tunnel_id,
-                        "opcode": opcode,
-                        "payload_b64": base64.b64encode(payload).decode("ascii"),
-                    },
-                    "_local_origin": True,
-                })
+                if not exchange(opcode=opcode, payload_b64=base64.b64encode(payload).decode("ascii")):
+                    break
         except Exception:
             pass
         finally:
@@ -2561,7 +2586,7 @@ def bootstrap_ssh_target(
     remote_path: str = "",
 ) -> dict:
     """Copy THIS single-file rmcp.py over SSH stdin to the remote host and verify it."""
-    my_bytes = Path(__file__).resolve().read_bytes()
+    my_bytes = _artifact_bytes()
     my_sha = hashlib.sha256(my_bytes).hexdigest()
     b64_src = base64.b64encode(my_bytes).decode("ascii")
 
@@ -3287,6 +3312,9 @@ def _peer_in_via(peer_alias: str, peer: dict, via_ids: list[str]) -> bool:
     return False
 
 
+# BEGIN src/node_state.py
+"""Merge node observations without treating omissions as revocations."""
+
 def _merge_node_metadata(entry: dict, resp: dict) -> None:
     result = resp.get("result")
     if not isinstance(result, dict):
@@ -3302,6 +3330,8 @@ def _merge_node_metadata(entry: dict, resp: dict) -> None:
         entry["capabilities"] = [c for c in caps if isinstance(c, str)]
     elif changed:
         entry.pop("capabilities", None)
+
+# END src/node_state.py
 
 
 def _learn_route(dst: str, next_hop_alias: str, resp: dict) -> None:
@@ -4984,7 +5014,7 @@ def _upgrade_single_target(
                 "install_path": install_path,
             }
 
-    my_bytes = Path(__file__).resolve().read_bytes()
+    my_bytes = _artifact_bytes()
 
     # Path A: SSH / local:// stdio peer (no persistent HTTP listener port to swap)
     if not is_http:
@@ -5277,6 +5307,18 @@ def _cli_upload(
                 return 0
 
 
+# BEGIN src/transfer.py
+"""Own the download lock, resumable state, and verified publication."""
+import base64
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+
 def _fmt_download_progress(done: int, total: int | None, elapsed: float, session_bytes: int) -> str:
     bps = session_bytes / max(elapsed, 1e-6)
     if bps >= 1024 * 1024:
@@ -5305,7 +5347,8 @@ def _fmt_download_progress(done: int, total: int | None, elapsed: float, session
     return f"[rmcp] download {size_s} ({speed_s})\n"
 
 
-def _cli_download(
+def download(
+    send_action, persistent_stdio_context, chunk_size,
     target: str,
     remote_path: str,
     local_path: str,
@@ -5325,13 +5368,13 @@ def _cli_download(
             else:
                 import fcntl
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return _download_locked(target, remote_path, dst, cwd, timeout, resume)
+            return _download_locked(send_action, persistent_stdio_context, chunk_size, target, remote_path, dst, cwd, timeout, resume)
     except OSError as exc:
         sys.stderr.write(f"[rmcp] download destination busy or inaccessible: {exc}\n")
         return 1
 
 
-def _download_locked(target, remote_path, dst, cwd, timeout, resume):
+def _download_locked(send_action, persistent_stdio_context, chunk_size, target, remote_path, dst, cwd, timeout, resume):
     part = Path(f"{dst}.rmcp.part")
     meta_path = Path(f"{dst}.rmcp.part.meta")
 
@@ -5388,7 +5431,7 @@ def _download_locked(target, remote_path, dst, cwd, timeout, resume):
                 resp = send_action(
                     target,
                     "download_chunk",
-                    {"path": remote_path, "cwd": cwd, "offset": offset, "length": STREAM_CHUNK},
+                    {"path": remote_path, "cwd": cwd, "offset": offset, "length": chunk_size},
                     timeout=timeout,
                 )
                 if not resp.get("ok"):
@@ -5474,7 +5517,7 @@ def _download_locked(target, remote_path, dst, cwd, timeout, resume):
         if resumed_from > 0:
             h = hashlib.sha256()
             with part.open("rb") as rf:
-                for blk in iter(lambda: rf.read(STREAM_CHUNK), b""):
+                for blk in iter(lambda: rf.read(chunk_size), b""):
                     h.update(blk)
         got_sha = h.hexdigest()
         if not remote_sha or (cur_total is not None and offset != int(cur_total)):
@@ -5501,6 +5544,20 @@ def _download_locked(target, remote_path, dst, cwd, timeout, resume):
         return 1
     finally:
         _close_handle()
+
+# END src/transfer.py
+
+
+def _cli_download(
+    target: str,
+    remote_path: str,
+    local_path: str,
+    cwd: str | None = None,
+    timeout: float = 120.0,
+    resume: bool = True,
+) -> int:
+    return download(send_action, persistent_stdio_context, STREAM_CHUNK,
+                    target, remote_path, local_path, cwd, timeout, resume)
 
 
 def _print_help() -> None:
@@ -6540,6 +6597,35 @@ def _setup_repl_readline():
     return readline, hist_file
 
 
+# BEGIN src/options.py
+"""Shared leading options. Leave everything after the first command untouched."""
+
+
+def leading_options(tokens, target, shell, timeout, session=None):
+    i = 0
+    while i < len(tokens):
+        key, equals, value = tokens[i].partition('=')
+        if key not in ('--to', '--shell', '--timeout') and not (session is not None and key == '--session'):
+            break
+        if not equals:
+            if i + 1 == len(tokens):
+                break
+            i += 1
+            value = tokens[i]
+        if key == '--to':
+            target = value
+        elif key == '--shell':
+            shell = value
+        elif key == '--timeout':
+            timeout = float(value)
+        else:
+            session = value
+        i += 1
+    return i, target, shell, timeout, session
+
+# END src/options.py
+
+
 def run_repl(
     initial_target: str = "",
     pinned_to: str = "",
@@ -6647,32 +6733,7 @@ def run_repl(
                     ):
                         parts = _split_repl_args(stripped)
                         idx = 0
-                        while idx < len(parts):
-                            if parts[idx] == "--to" and idx + 1 < len(parts):
-                                line_to = parts[idx + 1]
-                                idx += 2
-                                continue
-                            if parts[idx].startswith("--to="):
-                                line_to = parts[idx].split("=", 1)[1]
-                                idx += 1
-                                continue
-                            if parts[idx] == "--timeout" and idx + 1 < len(parts):
-                                line_timeout = float(parts[idx + 1])
-                                idx += 2
-                                continue
-                            if parts[idx].startswith("--timeout="):
-                                line_timeout = float(parts[idx].split("=", 1)[1])
-                                idx += 1
-                                continue
-                            if parts[idx] == "--shell" and idx + 1 < len(parts):
-                                line_shell = parts[idx + 1]
-                                idx += 2
-                                continue
-                            if parts[idx].startswith("--shell="):
-                                line_shell = parts[idx].split("=", 1)[1]
-                                idx += 1
-                                continue
-                            break
+                        idx, line_to, line_shell, line_timeout, _ = leading_options(parts, line_to, line_shell, line_timeout)
                         rem_parts = parts[idx:]
                         if not rem_parts:
                             continue
@@ -6780,40 +6841,7 @@ def cli_main(argv: list[str] | None = None) -> int:
     exec_timeout = 120.0
     sess_override = ""
     idx = 0
-    while idx < len(raw):
-        if raw[idx] == "--to" and idx + 1 < len(raw):
-            explicit_to = raw[idx + 1]
-            idx += 2
-            continue
-        if raw[idx].startswith("--to="):
-            explicit_to = raw[idx].split("=", 1)[1]
-            idx += 1
-            continue
-        if raw[idx] == "--shell" and idx + 1 < len(raw):
-            explicit_shell = raw[idx + 1]
-            idx += 2
-            continue
-        if raw[idx].startswith("--shell="):
-            explicit_shell = raw[idx].split("=", 1)[1]
-            idx += 1
-            continue
-        if raw[idx] == "--timeout" and idx + 1 < len(raw):
-            exec_timeout = float(raw[idx + 1])
-            idx += 2
-            continue
-        if raw[idx].startswith("--timeout="):
-            exec_timeout = float(raw[idx].split("=", 1)[1])
-            idx += 1
-            continue
-        if raw[idx] == "--session" and idx + 1 < len(raw):
-            sess_override = raw[idx + 1]
-            idx += 2
-            continue
-        if raw[idx].startswith("--session="):
-            sess_override = raw[idx].split("=", 1)[1]
-            idx += 1
-            continue
-        break
+    idx, explicit_to, explicit_shell, exec_timeout, sess_override = leading_options(raw, explicit_to, explicit_shell, exec_timeout, sess_override or "")
 
     prev_sess = _SESSION_OVERRIDE
     if sess_override:
