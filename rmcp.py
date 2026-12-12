@@ -84,6 +84,46 @@ def compute_code_hash(path: Path | None = None) -> str:
 
 CODE_HASH = compute_code_hash()
 
+CAPABILITIES: tuple[str, ...] = ("exec_shell",)
+
+PS_UTF8_PREAMBLE = (
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+    "$OutputEncoding = [System.Text.Encoding]::UTF8;\n"
+)
+VALID_SHELL_MODES: tuple[str, ...] = ("file", "stdin", "arg", "ps_encoded")
+SHELL_CLEAR_KEYWORDS: tuple[str, ...] = ("clear", "default", "none")
+
+BUILTIN_SHELLS: dict[str, dict] = {
+    "cmd": {
+        "argv": ["cmd.exe", "/d", "/c"],
+        "mode": "file",
+        "ext": ".cmd",
+        "preamble": "@chcp 65001 >nul\r\n",
+    },
+    "powershell": {
+        "argv": ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand"],
+        "mode": "ps_encoded",
+        "preamble": PS_UTF8_PREAMBLE,
+    },
+    "pwsh": {
+        "argv": ["pwsh", "-NoProfile", "-NonInteractive", "-EncodedCommand"],
+        "mode": "ps_encoded",
+        "preamble": PS_UTF8_PREAMBLE,
+    },
+    "bash": {
+        "argv": ["bash", "-s"],
+        "mode": "stdin",
+    },
+    "sh": {
+        "argv": ["sh", "-s"],
+        "mode": "stdin",
+    },
+    "zsh": {
+        "argv": ["zsh", "-s"],
+        "mode": "stdin",
+    },
+}
+
 
 # ---------------------------------------------------------------------------
 # State directory & Machine Identity
@@ -486,6 +526,7 @@ def load_topology_state() -> dict:
     topo.setdefault("default_active", topo.get("active", ""))
     topo.setdefault("peers", {})
     topo.setdefault("routes", {})
+    topo["shells"] = normalize_custom_shells(topo.get("shells"))
     topo["relay_policy"] = normalize_relay_policy(topo.get("relay_policy"))
     legacy_cwds: dict[str, str] = dict(topo.get("cwds") or {})
 
@@ -550,6 +591,10 @@ def save_topology_state(state: dict) -> None:
                 state["relay_policy"] if "relay_policy" in state else existing.get("relay_policy")
             ),
         }
+        raw_shells = state["shells"] if "shells" in state else existing.get("shells")
+        norm_shells = normalize_custom_shells(raw_shells)
+        if norm_shells:
+            out["shells"] = norm_shells
         _atomic_write_json(rf, out)
 
 
@@ -661,6 +706,7 @@ def load_router_state() -> dict:
         "default_active": topo.get("default_active", ""),
         "peers": topo["peers"],
         "routes": topo["routes"],
+        "shells": topo.get("shells") or {},
         "relay_policy": topo.get("relay_policy", normalize_relay_policy(None)),
         "active": effective_active,
         "cwds": merged_cwds,
@@ -966,7 +1012,253 @@ def _collect_env_snapshot() -> dict:
     }
 
 
-def _run_local_exec(command: str, cwd: str | None = None, timeout: float | None = None) -> dict:
+# ---------------------------------------------------------------------------
+# Data-Driven Shell Specs & Legacy Remote Compatibility Wrapper
+# ---------------------------------------------------------------------------
+
+def validate_shell_spec(spec: object) -> dict:
+    if not isinstance(spec, dict):
+        raise ValueError("shell spec must be a JSON object")
+    raw_argv = spec.get("argv")
+    if not isinstance(raw_argv, (list, tuple)) or not raw_argv or not all(isinstance(a, str) for a in raw_argv):
+        raise ValueError("shell spec 'argv' must be a non-empty list of strings")
+    if not raw_argv[0].strip():
+        raise ValueError("shell spec 'argv[0]' must be non-empty")
+    mode = str(spec.get("mode") or "").strip().lower()
+    if mode not in VALID_SHELL_MODES:
+        raise ValueError(f"shell spec 'mode' must be one of {VALID_SHELL_MODES}, got {mode!r}")
+    out: dict = {"argv": list(raw_argv), "mode": mode}
+    if spec.get("ext") is not None:
+        out["ext"] = str(spec["ext"])
+    if spec.get("preamble") is not None:
+        out["preamble"] = str(spec["preamble"])
+    return out
+
+
+def normalize_custom_shells(raw: object) -> dict[str, dict]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict] = {}
+    for name, spec in raw.items():
+        key = str(name or "").strip()
+        if not key or key.lower() in SHELL_CLEAR_KEYWORDS:
+            continue
+        with contextlib.suppress(ValueError):
+            out[key] = validate_shell_spec(spec)
+    return out
+
+
+def get_all_shells(state: dict | None = None) -> dict[str, dict]:
+    merged = {k: dict(v) for k, v in BUILTIN_SHELLS.items()}
+    custom = state.get("shells") if isinstance(state, dict) and "shells" in state else load_topology_state().get("shells")
+    for k, v in normalize_custom_shells(custom).items():
+        merged[k] = v
+    return merged
+
+
+def resolve_shell_name(name: str, all_shells: dict[str, dict]) -> str:
+    raw = str(name or "").strip()
+    if raw in all_shells:
+        return raw
+    low = raw.lower()
+    if low in all_shells:
+        return low
+    avail = ", ".join(sorted(all_shells.keys()))
+    raise ValueError(f"unknown shell '{raw}' (available: {avail})")
+
+
+def _find_target_record(target: str, state: dict) -> tuple[str, str, dict] | None:
+    peers = state.get("peers") or {}
+    if target in peers and isinstance(peers[target], dict):
+        return ("peers", target, peers[target])
+    for alias, p in peers.items():
+        if isinstance(p, dict) and _peer_matches_target(alias, p, target):
+            return ("peers", alias, p)
+    routes = state.get("routes") or {}
+    if target in routes and isinstance(routes[target], dict):
+        return ("routes", target, routes[target])
+    return None
+
+
+def _resolve_effective_shell(explicit_shell: str, target: str, state: dict) -> str:
+    all_shells = get_all_shells(state)
+    if explicit_shell:
+        s = explicit_shell.strip()
+        if s.lower() in ("default", "none", "native"):
+            return ""
+        return resolve_shell_name(s, all_shells)
+    if _is_local_target(target, state):
+        return ""
+    rec = _find_target_record(target, state)
+    if rec and rec[2].get("default_shell"):
+        return resolve_shell_name(str(rec[2]["default_shell"]), all_shells)
+    return ""
+
+
+def _target_supports_exec_shell(target: str, state: dict) -> bool:
+    if _is_local_target(target, state):
+        return True
+    rec = _find_target_record(target, state)
+    if rec is None:
+        return False
+    caps = rec[2].get("capabilities")
+    return isinstance(caps, list) and "exec_shell" in caps
+
+
+def _wrap_command_for_legacy_remote(
+    command: str,
+    shell_name: str,
+    spec: dict,
+    target_is_win: bool,
+    target: str,
+) -> str:
+    if shell_name == "cmd" and target_is_win and spec == BUILTIN_SHELLS["cmd"]:
+        return command
+    if shell_name == "sh" and not target_is_win and spec == BUILTIN_SHELLS["sh"]:
+        return command
+    mode = spec["mode"]
+    argv = list(spec["argv"])
+    preamble = spec.get("preamble") or ""
+    if mode == "ps_encoded":
+        encoded = base64.b64encode((preamble + command).encode("utf-16le")).decode("ascii")
+        cmd_argv = [encoded if a == "{encoded}" else a for a in argv] if "{encoded}" in argv else [*argv, encoded]
+        return subprocess.list2cmdline(cmd_argv) if target_is_win else " ".join(shlex.quote(a) for a in cmd_argv)
+    if shell_name in ("bash", "sh", "zsh"):
+        exe = argv[0]
+        full_script = preamble + command
+        if not target_is_win:
+            return f"{shlex.quote(exe)} -c {shlex.quote(full_script)}"
+        b64 = base64.b64encode(full_script.encode("utf-8")).decode("ascii")
+        return f'echo {b64}|{subprocess.list2cmdline([exe, "-c", f"base64 -d | {exe} -s"])}'
+    if mode == "arg" and not target_is_win:
+        payload = preamble + command
+        cmd_argv = [payload if a == "{command}" else a for a in argv] if "{command}" in argv else [*argv, payload]
+        return " ".join(shlex.quote(a) for a in cmd_argv)
+    raise ValueError(
+        f"shell '{shell_name}' (mode='{mode}') requires native exec_shell support on remote node '{target}'; "
+        f"sync/upgrade rmcp.py on '{target}' first (e.g. `rmcp :upgrade {target}`)"
+    )
+
+
+def _build_shell_exec_plan(
+    command: str,
+    shell: str | None,
+    shell_spec: dict | None,
+    tag: str,
+    pwd_marker: str,
+    tmp_files: list[Path],
+) -> tuple[str | list[str], bool, bytes | None, bool]:
+    """Return `(popen_cmd, use_shell, stdin_bytes, strip_marker_newline)` for `_run_local_exec`."""
+    import tempfile as _tempfile
+
+    shell_name = (shell or "").strip()
+    custom_shells = normalize_custom_shells(load_topology_state().get("shells"))
+    is_native_win = IS_WINDOWS and not shell_spec and (not shell_name or (shell_name.lower() == "cmd" and "cmd" not in custom_shells))
+    is_native_posix = (not IS_WINDOWS) and not shell_spec and (not shell_name or (shell_name.lower() == "sh" and "sh" not in custom_shells))
+
+    if is_native_win:
+        tdir = Path(_tempfile.gettempdir())
+        user_bat = tdir / f"rmcp_u_{os.getpid()}_{tag}.cmd"
+        wrap_bat = tdir / f"rmcp_w_{os.getpid()}_{tag}.cmd"
+        tmp_files.extend([user_bat, wrap_bat])
+        user_bat.write_bytes(f"@chcp 65001 >nul\r\n{command}\r\n".encode("utf-8"))
+        wrap_bat.write_bytes(
+            (
+                "@echo off\r\n"
+                "chcp 65001 >nul\r\n"
+                f'call "{user_bat}"\r\n'
+                "set __RMCP_EC=%ERRORLEVEL%\r\n"
+                f"echo {pwd_marker}:%CD%\r\n"
+                "exit /b %__RMCP_EC%\r\n"
+            ).encode("utf-8")
+        )
+        return (["cmd.exe", "/d", "/c", str(wrap_bat)], False, None, False)
+
+    if is_native_posix:
+        script = (
+            f"{command}\n"
+            "__rmcp_ec=$?\n"
+            f'printf "\\n{pwd_marker}:%s\\n" "$PWD"\n'
+            "exit $__rmcp_ec"
+        )
+        return (script, True, None, True)
+
+    low = shell_name.lower()
+    if shell_name in custom_shells:
+        spec = custom_shells[shell_name]
+        is_custom = True
+    elif low in custom_shells:
+        spec = custom_shells[low]
+        is_custom = True
+    elif shell_spec is not None:
+        spec = validate_shell_spec(shell_spec)
+        is_custom = True
+    elif low in BUILTIN_SHELLS:
+        spec = BUILTIN_SHELLS[low]
+        is_custom = False
+    else:
+        avail = ", ".join(sorted({*BUILTIN_SHELLS.keys(), *custom_shells.keys()}))
+        raise ValueError(f"unknown shell '{shell_name}' (available: {avail})")
+
+    argv = list(spec["argv"])
+    mode = spec["mode"]
+    preamble = spec.get("preamble") or ""
+    payload = preamble + command
+    strip_marker_nl = False
+
+    if not is_custom and low in ("bash", "sh", "zsh") and mode == "stdin":
+        payload = (
+            f"{payload}\n"
+            "__rmcp_ec=$?\n"
+            f'printf "\\n{pwd_marker}:%s\\n" "$PWD"\n'
+            "exit $__rmcp_ec\n"
+        )
+        strip_marker_nl = True
+    elif not is_custom and low in ("powershell", "pwsh") and mode == "ps_encoded":
+        payload = (
+            f"{preamble}"
+            "$global:LASTEXITCODE = $null\n"
+            f"{command}\n"
+            "$__rmcp_ok = $?\n"
+            "$__rmcp_ec = if ($null -ne $global:LASTEXITCODE) { [int]$global:LASTEXITCODE } elseif ($__rmcp_ok) { 0 } else { 1 }\n"
+            f'[Console]::WriteLine("`n{pwd_marker}:$((Get-Location).Path)")\n'
+            "exit $__rmcp_ec\n"
+        )
+        strip_marker_nl = True
+
+    if mode == "stdin":
+        return (argv, False, payload.encode("utf-8"), strip_marker_nl)
+    if mode == "arg":
+        cmd_argv = [payload if a == "{command}" else a for a in argv] if "{command}" in argv else [*argv, payload]
+        return (cmd_argv, False, None, strip_marker_nl)
+    if mode == "file":
+        ext = spec.get("ext") or ".txt"
+        tf = Path(_tempfile.gettempdir()) / f"rmcp_s_{os.getpid()}_{tag}{ext}"
+        tmp_files.append(tf)
+        enc = "utf-8-sig" if ext.lower() == ".ps1" else "utf-8"
+        tf.write_bytes(payload.encode(enc))
+        cmd_argv = [str(tf) if a == "{file}" else a for a in argv] if "{file}" in argv else [*argv, str(tf)]
+        return (cmd_argv, False, None, strip_marker_nl)
+    # mode == "ps_encoded"
+    encoded = base64.b64encode(payload.encode("utf-16le")).decode("ascii")
+    if len(encoded) > 24000 and any(a.lower() in ("-encodedcommand", "-enc", "-e") for a in argv):
+        tf = Path(_tempfile.gettempdir()) / f"rmcp_s_{os.getpid()}_{tag}.ps1"
+        tmp_files.append(tf)
+        tf.write_bytes(payload.encode("utf-8-sig"))
+        cmd_argv = ["-File" if a.lower() in ("-encodedcommand", "-enc", "-e") else a for a in argv]
+        cmd_argv = [str(tf) if a == "{encoded}" else a for a in cmd_argv] if "{encoded}" in cmd_argv else [*cmd_argv, str(tf)]
+        return (cmd_argv, False, None, strip_marker_nl)
+    cmd_argv = [encoded if a == "{encoded}" else a for a in argv] if "{encoded}" in argv else [*argv, encoded]
+    return (cmd_argv, False, None, strip_marker_nl)
+
+
+def _run_local_exec(
+    command: str,
+    cwd: str | None = None,
+    timeout: float | None = None,
+    shell: str | None = None,
+    shell_spec: dict | None = None,
+) -> dict:
     workdir = cwd or str(Path.cwd())
     if not Path(workdir).is_dir():
         workdir = str(Path.cwd())
@@ -980,45 +1272,30 @@ def _run_local_exec(command: str, cwd: str | None = None, timeout: float | None 
     pwd_marker = f"__RMCP_PWD_{tag}__"
     tmp_files: list[Path] = []
 
+    stage = "prepare"
+    actual_shell = shell or ("cmd" if IS_WINDOWS else "sh")
     try:
-        if IS_WINDOWS:
-            import tempfile as _tempfile
-            tdir = Path(_tempfile.gettempdir())
-            user_bat = tdir / f"rmcp_u_{os.getpid()}_{tag}.cmd"
-            wrap_bat = tdir / f"rmcp_w_{os.getpid()}_{tag}.cmd"
-            tmp_files.extend([user_bat, wrap_bat])
-            user_bat.write_bytes(f"@chcp 65001 >nul\r\n{command}\r\n".encode("utf-8"))
-            wrap_bat.write_bytes(
-                (
-                    "@echo off\r\n"
-                    "chcp 65001 >nul\r\n"
-                    f'call "{user_bat}"\r\n'
-                    "set __RMCP_EC=%ERRORLEVEL%\r\n"
-                    f"echo {pwd_marker}:%CD%\r\n"
-                    "exit /b %__RMCP_EC%\r\n"
-                ).encode("utf-8")
-            )
-            popen_cmd: str | list[str] = ["cmd.exe", "/d", "/c", str(wrap_bat)]
-            use_shell = False
-        else:
-            popen_cmd = (
-                f"{command}\n"
-                "__rmcp_ec=$?\n"
-                f'printf "\\n{pwd_marker}:%s\\n" "$PWD"\n'
-                "exit $__rmcp_ec"
-            )
-            use_shell = True
-
+        popen_cmd, use_shell, stdin_bytes, strip_marker_nl = _build_shell_exec_plan(
+            command=command,
+            shell=shell,
+            shell_spec=shell_spec,
+            tag=tag,
+            pwd_marker=pwd_marker,
+            tmp_files=tmp_files,
+        )
+        stage = "launch"
         proc = subprocess.Popen(
             popen_cmd,
             shell=use_shell,
             cwd=workdir,
             env=child_env,
+            stdin=subprocess.PIPE if stdin_bytes is not None else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+        stage = "wait"
         try:
-            raw_out, raw_err = proc.communicate(timeout=timeout)
+            raw_out, raw_err = proc.communicate(input=stdin_bytes, timeout=timeout)
             code = proc.returncode
             timed_out = False
         except subprocess.TimeoutExpired:
@@ -1026,8 +1303,11 @@ def _run_local_exec(command: str, cwd: str | None = None, timeout: float | None 
             raw_out, raw_err = proc.communicate()
             code = 124
             timed_out = True
+        missing = any(not tf.exists() for tf in tmp_files)
     except Exception as e:
-        return {"stdout": "", "stderr": f"{type(e).__name__}: {e}\n", "exit_code": -1, "cwd": workdir}
+        return {"stdout": "", "stderr": type(e).__name__ + "\n", "exit_code": -1,
+                "cwd": workdir, "stage": stage, "actual_shell": actual_shell,
+                "process_state": "unknown" if stage == "wait" else "not_started"}
     finally:
         for tf in tmp_files:
             with contextlib.suppress(Exception):
@@ -1048,9 +1328,8 @@ def _run_local_exec(command: str, cwd: str | None = None, timeout: float | None 
             clean_lines.append(line)
 
     cleaned_out = "".join(clean_lines)
-    # Remove the extra trailing newline injected before pwd_marker on POSIX if original didn't have one
-    if not IS_WINDOWS and cleaned_out.endswith("\n") and not stdout_text.startswith(pwd_marker):
-        # Keep normal trailing newline of commands like `echo hi`, strip only the synthetic marker newline
+    # Remove the extra trailing newline injected before pwd_marker when present
+    if strip_marker_nl and not stdout_text.startswith(pwd_marker):
         idx = stdout_text.rfind(f"\n{pwd_marker}:")
         if idx != -1:
             cleaned_out = stdout_text[:idx]
@@ -1060,6 +1339,9 @@ def _run_local_exec(command: str, cwd: str | None = None, timeout: float | None 
         "stderr": stderr_text,
         "exit_code": code,
         "cwd": new_cwd,
+        "stage": "timeout" if timed_out else "script_missing" if missing and code else "command",
+        "actual_shell": actual_shell,
+        "process_state": "direct_child_stopped" if timed_out else "exited",
         "timed_out": timed_out,
     }
 
@@ -1692,6 +1974,33 @@ def start_mesh_gateway(port: int = 17777, host: str = "127.0.0.1") -> ThreadingH
     return srv
 
 
+def _popen_detached(cmd_or_argv, **kwargs) -> subprocess.Popen:
+    """Spawn a detached child process; on Windows try CREATE_BREAKAWAY_FROM_JOB with OSError fallback."""
+    if IS_WINDOWS:
+        base_flags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        )
+        breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        # WHY: Windows OpenSSH places session children in a Job Object that terminates them on SSH
+        # disconnect; CREATE_BREAKAWAY_FROM_JOB lets :spawn and detached daemons survive logout,
+        # falling back on OSError (WinError 5) when a parent Job forbids breakaway.
+        try:
+            return subprocess.Popen(
+                cmd_or_argv,
+                creationflags=base_flags | breakaway_flag,
+                **kwargs,
+            )
+        except OSError:
+            return subprocess.Popen(
+                cmd_or_argv,
+                creationflags=base_flags,
+                **kwargs,
+            )
+    return subprocess.Popen(cmd_or_argv, start_new_session=True, **kwargs)
+
+
 def execute_local_action(action: str, params: dict, origin: dict | None = None) -> dict:
     """Execute a router envelope action on THIS machine."""
     state = load_topology_state()
@@ -1716,6 +2025,7 @@ def execute_local_action(action: str, params: dict, origin: dict | None = None) 
             "user": current_user(),
             "platform": sys.platform,
             "is_windows": IS_WINDOWS,
+            "capabilities": list(CAPABILITIES),
         }
         if caller_label:
             out["caller"] = caller_label
@@ -1729,6 +2039,8 @@ def execute_local_action(action: str, params: dict, origin: dict | None = None) 
             command=str(params.get("command", "")),
             cwd=params.get("cwd"),
             timeout=params.get("timeout"),
+            shell=params.get("shell"),
+            shell_spec=params.get("shell_spec"),
         )
 
     if action == "cd":
@@ -1818,7 +2130,8 @@ def execute_local_action(action: str, params: dict, origin: dict | None = None) 
             raise FileNotFoundError(f"not found: {p}")
         offset = int(params.get("offset", 0))
         length = int(params.get("length", STREAM_CHUNK))
-        size = p.stat().st_size
+        st = p.stat()
+        size = st.st_size
         with p.open("rb") as f:
             f.seek(offset)
             chunk = f.read(length)
@@ -1828,6 +2141,7 @@ def execute_local_action(action: str, params: dict, origin: dict | None = None) 
             "offset": offset,
             "bytes": len(chunk),
             "total_size": size,
+            "mtime": st.st_mtime,
             "eof": eof,
         }
         if eof:
@@ -1860,15 +2174,24 @@ def execute_local_action(action: str, params: dict, origin: dict | None = None) 
             "stdout": out_f or subprocess.DEVNULL,
             "stderr": err_f or subprocess.DEVNULL,
             "stdin": subprocess.DEVNULL,
+            "shell": use_shell,
         }
-        if IS_WINDOWS:
-            kwargs["creationflags"] = (
-                getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-                | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-            )
-        else:
-            kwargs["start_new_session"] = True
-        proc = subprocess.Popen(cmd if use_shell else argv, shell=use_shell, **kwargs)
+        spawn_target = cmd if use_shell else argv
+        if IS_WINDOWS and use_shell and isinstance(spawn_target, str) and spawn_target.lstrip().startswith('"'):
+            # WHY: `cmd.exe /c` strips the first and last `"` whenever a command starts with `"`
+            # and has >2 quotes (e.g. `"C:/Program Files/python.exe" -c "a b"` from list2cmdline).
+            # Wrapping once ensures cmd.exe strips only the outer wrapper quotes.
+            spawn_target = f'"{spawn_target.lstrip()}"'
+        try:
+            proc = _popen_detached(spawn_target, **kwargs)
+        except Exception:
+            if err_f is not None and err_f is not out_f:
+                with contextlib.suppress(Exception):
+                    err_f.close()
+            if out_f is not None:
+                with contextlib.suppress(Exception):
+                    out_f.close()
+            raise
         info: dict = {
             "pid": proc.pid,
             "command": cmd if use_shell else argv,
@@ -2604,6 +2927,10 @@ def _legacy_http_exec_ndjson(base_url: str, token: str, params: dict, timeout: f
         body_dict["cwd"] = params["cwd"]
     if params.get("timeout") is not None:
         body_dict["timeout"] = params["timeout"]
+    if params.get("shell"):
+        body_dict["shell"] = params["shell"]
+    if params.get("shell_spec"):
+        body_dict["shell_spec"] = params["shell_spec"]
 
     data = json.dumps(body_dict).encode("utf-8")
     req = urllib.request.Request(
@@ -2960,6 +3287,23 @@ def _peer_in_via(peer_alias: str, peer: dict, via_ids: list[str]) -> bool:
     return False
 
 
+def _merge_node_metadata(entry: dict, resp: dict) -> None:
+    result = resp.get("result")
+    if not isinstance(result, dict):
+        result = {}
+    changed = False
+    for key in ("node_id", "code_hash", "version"):
+        value = resp.get(key) or result.get(key)
+        if isinstance(value, str) and value:
+            changed |= entry.get(key) != value
+            entry[key] = value
+    caps = resp.get("capabilities", result.get("capabilities"))
+    if isinstance(caps, list):
+        entry["capabilities"] = [c for c in caps if isinstance(c, str)]
+    elif changed:
+        entry.pop("capabilities", None)
+
+
 def _learn_route(dst: str, next_hop_alias: str, resp: dict) -> None:
     if not dst or dst == next_hop_alias:
         return
@@ -2973,14 +3317,16 @@ def _learn_route(dst: str, next_hop_alias: str, resp: dict) -> None:
         is_explicit = bool(
             prev_route.get("explicit", False) and prev_route.get("next_hop") == next_hop_alias
         )
-        state["routes"][dst] = {
+        route_rec = {
+            **prev_route,
             "next_hop": next_hop_alias,
             "path": resp.get("via") or [],
-            "node_id": resp.get("node_id", ""),
             "platform": plat or prev_plat,
             "updated_at": int(time.time()),
             "explicit": is_explicit,
         }
+        _merge_node_metadata(route_rec, resp)
+        state["routes"][dst] = route_rec
         save_topology_state(state)
 
 
@@ -3178,6 +3524,7 @@ def route_envelope(env: dict, timeout: float = 120.0) -> dict:
                 "alias": my_alias,
                 "hostname": socket.gethostname(),
                 "platform": sys.platform,
+                "capabilities": list(CAPABILITIES),
                 "via": via + [my_alias or my_id],
             }
             if was_e2e:
@@ -3399,6 +3746,21 @@ def route_envelope(env: dict, timeout: float = 120.0) -> dict:
     return {"ok": False, "error": f"no route to '{dst}' ({detail})"}
 
 
+def _maybe_refresh_target_capabilities(dst: str, resp: dict, state: dict) -> None:
+    if not resp.get("ok") or _is_local_target(dst, state):
+        return
+    with _STATE_LOCK:
+        topo = load_topology_state()
+        rec = _find_target_record(dst, topo)
+        if rec is None:
+            return
+        entry = rec[2]
+        before = entry.copy()
+        _merge_node_metadata(entry, resp)
+        if entry != before:
+            save_topology_state(topo)
+
+
 def send_action(
     dst: str,
     action: str,
@@ -3422,7 +3784,9 @@ def send_action(
     }
     if dst_port is not None:
         env["dst_port"] = int(dst_port)
-    return route_envelope(env, timeout=timeout)
+    resp = route_envelope(env, timeout=timeout)
+    _maybe_refresh_target_capabilities(dst or "self", resp, state)
+    return resp
 
 
 def connect_peer_local(
@@ -3476,6 +3840,8 @@ def connect_peer_local(
                 "hostname": info.get("hostname", ""),
                 "platform": info.get("platform", ""),
                 "cwd": info.get("cwd", ""),
+                "version": info.get("version", ""),
+                "capabilities": list(info.get("capabilities") or resp.get("capabilities") or []),
             }
         )
     elif ep.startswith(("http://", "https://")):
@@ -3507,6 +3873,8 @@ def connect_peer_local(
                 "hostname": info.get("hostname", ""),
                 "platform": info.get("platform", ""),
                 "cwd": info.get("cwd", ""),
+                "version": info.get("version", ""),
+                "capabilities": list(info.get("capabilities") or resp.get("capabilities") or []),
             }
         )
     elif ep.startswith("local://"):
@@ -3536,6 +3904,8 @@ def connect_peer_local(
                 "hostname": info.get("hostname", ""),
                 "platform": info.get("platform", ""),
                 "cwd": info.get("cwd", ""),
+                "version": info.get("version", ""),
+                "capabilities": list(info.get("capabilities") or resp.get("capabilities") or []),
             }
         )
     else:
@@ -3585,12 +3955,17 @@ def connect_peer_local(
                 "hostname": info.get("hostname", ""),
                 "platform": info.get("platform", ""),
                 "cwd": info.get("cwd", ""),
+                "version": info.get("version", ""),
+                "capabilities": list(info.get("capabilities") or resp.get("capabilities") or []),
                 "bootstrapped": bootstrapped,
             }
         )
 
     with _STATE_LOCK:
         topo = load_topology_state()
+        prev_peer = topo["peers"].get(alias)
+        if isinstance(prev_peer, dict) and prev_peer.get("default_shell") and "default_shell" not in peer_entry:
+            peer_entry["default_shell"] = prev_peer["default_shell"]
         topo["peers"][alias] = peer_entry
         if not topo.get("default_active"):
             topo["default_active"] = alias
@@ -4061,7 +4436,13 @@ class NodeHTTPHandler(BaseHTTPRequestHandler):
 
             if path_only == "/exec":
                 body = self._read_json()
-                r = _run_local_exec(body.get("command", ""), body.get("cwd"), body.get("timeout"))
+                r = _run_local_exec(
+                    body.get("command", ""),
+                    body.get("cwd"),
+                    body.get("timeout"),
+                    shell=body.get("shell"),
+                    shell_spec=body.get("shell_spec"),
+                )
                 frames = []
                 if r["stdout"]:
                     frames.append({"t": "out", "d": r["stdout"]})
@@ -4336,6 +4717,7 @@ _MGMT_COMMANDS = {
     "status",
     "use",
     "to",
+    "default-shell",
     "connect",
     "disconnect",
     "rm",
@@ -4418,14 +4800,12 @@ def _spawn_detached_self(child_args: list[str], log_path: Path) -> int:
         "stdout": log_f,
         "stderr": log_f,
     }
-    if IS_WINDOWS:
-        kwargs["creationflags"] = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-        )
-    else:
-        kwargs["start_new_session"] = True
-    proc = subprocess.Popen([exe, str(Path(__file__).resolve()), *child_args], **kwargs)
+    try:
+        proc = _popen_detached([exe, str(Path(__file__).resolve()), *child_args], **kwargs)
+    except Exception:
+        with contextlib.suppress(Exception):
+            log_f.close()
+        raise
     return proc.pid
 
 
@@ -4897,23 +5277,113 @@ def _cli_upload(
                 return 0
 
 
+def _fmt_download_progress(done: int, total: int | None, elapsed: float, session_bytes: int) -> str:
+    bps = session_bytes / max(elapsed, 1e-6)
+    if bps >= 1024 * 1024:
+        speed_s = f"{bps / (1024 * 1024):.1f} MB/s"
+    elif bps >= 1024:
+        speed_s = f"{bps / 1024:.1f} KB/s"
+    else:
+        speed_s = f"{bps:.0f} B/s"
+
+    if total is not None and total >= 0:
+        if total >= 1024 * 1024:
+            size_s = f"{done / (1024 * 1024):.1f}/{total / (1024 * 1024):.1f} MB"
+        elif total >= 1024:
+            size_s = f"{done / 1024:.1f}/{total / 1024:.1f} KB"
+        else:
+            size_s = f"{done}/{total} B"
+        pct = (done * 100.0 / total) if total > 0 else 100.0
+        return f"[rmcp] download {size_s} ({pct:.1f}%, {speed_s})\n"
+
+    if done >= 1024 * 1024:
+        size_s = f"{done / (1024 * 1024):.1f} MB"
+    elif done >= 1024:
+        size_s = f"{done / 1024:.1f} KB"
+    else:
+        size_s = f"{done} B"
+    return f"[rmcp] download {size_s} ({speed_s})\n"
+
+
 def _cli_download(
     target: str,
     remote_path: str,
     local_path: str,
     cwd: str | None = None,
     timeout: float = 120.0,
+    resume: bool = True,
 ) -> int:
     dst = Path(local_path).expanduser()
     dst.parent.mkdir(parents=True, exist_ok=True)
-    part = dst.with_suffix(dst.suffix + f".rmcp_dl.{os.getpid()}")
+    # Never unlink the lock: waiters must always lock the same inode.
+    try:
+        with Path(f"{dst}.rmcp.lock").open("a+b") as lock:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return _download_locked(target, remote_path, dst, cwd, timeout, resume)
+    except OSError as exc:
+        sys.stderr.write(f"[rmcp] download destination busy or inaccessible: {exc}\n")
+        return 1
+
+
+def _download_locked(target, remote_path, dst, cwd, timeout, resume):
+    part = Path(f"{dst}.rmcp.part")
+    meta_path = Path(f"{dst}.rmcp.part.meta")
+
     offset = 0
+    resumed_from = 0
+    saved_meta: dict | None = None
+
+    if not resume:
+        for p in (part, meta_path):
+            with contextlib.suppress(Exception):
+                p.unlink()
+    elif part.is_file() and meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = None
+        if (
+            isinstance(meta, dict)
+            and meta.get("target") == target
+            and meta.get("remote_path") == remote_path
+            and meta.get("cwd") == cwd
+        ):
+            part_size = part.stat().st_size
+            saved_total = meta.get("total_size")
+            if part_size > 0 and (saved_total is None or (type(saved_total) is int and part_size <= saved_total)):
+                offset = part_size
+                resumed_from = part_size
+                saved_meta = meta
+
     h = hashlib.sha256()
     remote_sha = ""
     via_str = target
+    started_at = time.monotonic()
+    last_progress_ts = started_at
+    meta_written = False
+    f_handle = None
+
+    def _close_handle() -> None:
+        nonlocal f_handle
+        if f_handle is not None:
+            with contextlib.suppress(Exception):
+                f_handle.close()
+            f_handle = None
+
+    def _cleanup_partial() -> None:
+        _close_handle()
+        for p in (part, meta_path):
+            with contextlib.suppress(Exception):
+                p.unlink()
 
     try:
-        with persistent_stdio_context(), part.open("wb") as f:
+        with persistent_stdio_context():
             while True:
                 resp = send_action(
                     target,
@@ -4922,36 +5392,115 @@ def _cli_download(
                     timeout=timeout,
                 )
                 if not resp.get("ok"):
-                    sys.stderr.write(f"[rmcp] download failed at offset {offset}: {resp.get('error')}\n")
-                    with contextlib.suppress(Exception):
-                        part.unlink()
+                    if offset == 0:
+                        _cleanup_partial()
+                    hint = " (partial file kept for resume)" if offset > 0 and part.is_file() and meta_path.is_file() else ""
+                    sys.stderr.write(f"[rmcp] download failed at offset {offset}: {resp.get('error')}{hint}\n")
                     return 1
                 via_str = " -> ".join(resp.get("via") or [target])
                 res = resp.get("result") or {}
+                cur_total = res.get("total_size")
+                cur_mtime = res.get("mtime")
+
+                if saved_meta is not None:
+                    saved_total = saved_meta.get("total_size")
+                    saved_mtime = saved_meta.get("mtime")
+                    changed = (
+                        (cur_total is not None and saved_total is not None and int(cur_total) != int(saved_total))
+                        or (cur_mtime is not None and saved_mtime is not None and cur_mtime != saved_mtime)
+                        or (cur_total is not None and offset > int(cur_total))
+                    )
+                    saved_meta = None
+                    if changed:
+                        sys.stderr.write(
+                            "[rmcp] remote file changed (size/mtime mismatch), restarting download from offset 0\n"
+                        )
+                        _cleanup_partial()
+                        offset = 0
+                        resumed_from = 0
+                        started_at = time.monotonic()
+                        last_progress_ts = started_at
+                        h = hashlib.sha256()
+                        continue
+                    f_handle = part.open("r+b")
+                    f_handle.seek(offset)
+                    f_handle.truncate(offset)
+                elif f_handle is None:
+                    f_handle = part.open("wb")
+
+                if not meta_written:
+                    meta_doc = {
+                        "target": target,
+                        "remote_path": remote_path,
+                        "cwd": cwd,
+                        "total_size": cur_total,
+                        "mtime": cur_mtime,
+                    }
+                    if meta_path.exists():
+                        meta_path.unlink()
+                    try:
+                        meta_path.write_text(json.dumps(meta_doc, ensure_ascii=False), encoding="utf-8")
+                    except OSError:
+                        sys.stderr.write("[rmcp] resume metadata unavailable; cannot resume this transfer\n")
+                    meta_written = True
+
                 chunk = base64.b64decode(res.get("data_b64", ""))
-                f.write(chunk)
-                h.update(chunk)
-                offset += len(chunk)
-                if res.get("eof") or not chunk:
+                if chunk:
+                    f_handle.write(chunk)
+                    f_handle.flush()
+                    if resumed_from == 0:
+                        h.update(chunk)
+                    offset += len(chunk)
+
+                done_flag = bool(res.get("eof")) or not chunk
+                now = time.monotonic()
+                if done_flag or (now - last_progress_ts) >= 2.0:
+                    sys.stderr.write(
+                        _fmt_download_progress(
+                            offset,
+                            int(cur_total) if cur_total is not None else None,
+                            now - started_at,
+                            offset - resumed_from,
+                        )
+                    )
+                    sys.stderr.flush()
+                    last_progress_ts = now
+
+                if done_flag:
                     remote_sha = res.get("sha256", "")
                     break
+
+        _close_handle()
+        if resumed_from > 0:
+            h = hashlib.sha256()
+            with part.open("rb") as rf:
+                for blk in iter(lambda: rf.read(STREAM_CHUNK), b""):
+                    h.update(blk)
         got_sha = h.hexdigest()
-        if remote_sha and got_sha != remote_sha.lower():
-            with contextlib.suppress(Exception):
-                part.unlink()
+        if not remote_sha or (cur_total is not None and offset != int(cur_total)):
+            _cleanup_partial()
+            sys.stderr.write("[rmcp] incomplete or missing remote sha256; destination unchanged\n")
+            return 1
+        if got_sha != remote_sha.lower():
+            _cleanup_partial()
             sys.stderr.write(f"[rmcp] sha256 mismatch: local={got_sha} != remote={remote_sha}\n")
             return 1
         os.replace(part, dst)
+        with contextlib.suppress(Exception):
+            meta_path.unlink()
         print(
             f"[rmcp] downloaded {target}:{remote_path} -> {dst} "
             f"({offset} bytes, sha256={got_sha[:12]}..., via {via_str})"
         )
         return 0
     except Exception as e:
-        with contextlib.suppress(Exception):
-            part.unlink()
-        sys.stderr.write(f"[rmcp] download error: {e}\n")
+        if offset == 0:
+            _cleanup_partial()
+        hint = " (partial file kept for resume)" if offset > 0 and part.is_file() and meta_path.is_file() else ""
+        sys.stderr.write(f"[rmcp] download error: {e}{hint}\n")
         return 1
+    finally:
+        _close_handle()
 
 
 def _print_help() -> None:
@@ -4963,12 +5512,18 @@ Usage:
   rmcp -i | :repl [target]                Start interactive shell with persistent multi-hop pipes
   rmcp <command...>                       Run shell command on active remote node (cwd preserved)
   rmcp --to <node> <command...>           Run one-shot command on <node> without switching active
+  rmcp --shell <name> <command...>        Run command via specified shell (overrides node default_shell)
+  rmcp --timeout <sec> <command...>       Override command/transfer timeout in seconds (default: 120s)
   rmcp --session <name> <command...>      Pin an explicit caller session scope (overrides auto-scope)
   rmcp :<mgmt-cmd> [args...]              Execute rmcp mesh/node management command
+                                          (pass :<mgmt-cmd> and args separately; do NOT quote together)
 
 Mesh & Routing Commands:
   :repl | :shell [target]                 Enter interactive REPL (inside REPL: :q / exit, !<cmd>)
   :local <command...>                     Run a command on THIS local machine without switching :use
+  :default-shell [<node> [<shell>|clear]] List, inspect, set, or clear per-node default shell
+                                          Built-ins: cmd, powershell, pwsh, bash, sh, zsh
+                                          (extend via top-level "shells" map in router.json)
   :id [--alias <name>] [--show-token]     Show node_id, code_hash, alias, and caller session
   :sessions [--clear|--clear-all]         List (or clear) isolated per-caller sessions on this host
   :nodes | :peers | :routes [target]      Show local (or remote node's) known peers & cached routes
@@ -5006,7 +5561,9 @@ Remote File & Process Commands (work across arbitrary multi-hop chains):
   :write <remote_path> <content>          Atomically write text file on target
   :edit <remote_path> <old> <new>         Replace unique occurrence of <old> with <new> on target
   :upload <local_path> <remote_path>      Stream file to target with SHA-256 verification
-  :download <remote_path> <local_path>    Stream file from target with SHA-256 verification
+  :download <remote_path> <local_path> [--no-resume]
+                                          Stream file from target with SHA-256 verification,
+                                          auto-resume (.rmcp.part) & stderr progress
   :spawn <command> [--stdout <log_path>]  Start detached background process on target
   :ps                                     List spawned background processes on target
   :kill <pid> [TERM|KILL]                 Terminate a spawned process on target
@@ -5047,19 +5604,62 @@ def _exec_remote_shell(
     state: dict,
     exec_timeout: float = 120.0,
     persist_cwd: bool = True,
+    explicit_shell: str = "",
 ) -> int:
-    cur_cwd = state.get("cwds", {}).get(target) if persist_cwd else str(Path.cwd())
-    resp = send_action(
-        target,
-        "exec",
-        {"command": cmd_str, "cwd": cur_cwd, "timeout": exec_timeout},
-        timeout=exec_timeout + 15.0,
-    )
-    if not resp.get("ok"):
-        sys.stderr.write(f"[rmcp] exec error on '{target}': {resp.get('error')}\n")
-        return 1
+    try:
+        effective_shell = _resolve_effective_shell(explicit_shell, target, state)
+    except ValueError as e:
+        sys.stderr.write(f"[rmcp] {e}\n")
+        return 2
 
-    res = resp.get("result") or {}
+    cur_cwd = state.get("cwds", {}).get(target) if persist_cwd else str(Path.cwd())
+    exec_params: dict = {"command": cmd_str, "cwd": cur_cwd, "timeout": exec_timeout}
+    if effective_shell:
+        all_shells = get_all_shells(state)
+        spec = all_shells[effective_shell]
+        if _target_supports_exec_shell(target, state):
+            exec_params["shell"] = effective_shell
+            custom_shells = normalize_custom_shells(state.get("shells"))
+            if effective_shell in custom_shells or effective_shell not in BUILTIN_SHELLS:
+                exec_params["shell_spec"] = spec
+        else:
+            try:
+                exec_params["command"] = _wrap_command_for_legacy_remote(
+                    cmd_str,
+                    effective_shell,
+                    spec,
+                    target_is_win=_is_target_windows(target, state),
+                    target=target,
+                )
+            except ValueError as e:
+                sys.stderr.write(f"[rmcp] {e}\n")
+                return 2
+
+    def diagnose(stage, actual="unknown", process="unknown"):
+        def label(value):
+            return value if isinstance(value, str) and value in BUILTIN_SHELLS else "custom/unknown"
+        requested = label(effective_shell) if effective_shell else "default"
+        mode = "legacy" if effective_shell and "shell" not in exec_params else "native"
+        sys.stderr.write(f"[rmcp] stage={stage} requested={requested} mode={mode} "
+                         f"actual={label(actual)} process={process}\n")
+
+    try:
+        resp = send_action(target, "exec", exec_params, timeout=exec_timeout + 15.0)
+    except KeyboardInterrupt:
+        diagnose("cancelled_locally")
+        return 130
+    except (OSError, EOFError, RuntimeError):
+        diagnose("transport")
+        return 1
+    res = resp.get("result")
+    if not resp.get("ok") or not isinstance(res, dict) or "exit_code" not in res:
+        diagnose("unconfirmed")
+        return 1
+    if res.get("exit_code") or res.get("timed_out"):
+        stage = res.get("stage")
+        process = res.get("process_state")
+        diagnose(stage if stage in ("prepare", "launch", "wait", "timeout", "command", "script_missing") else "unknown",
+                 res.get("actual_shell"), process if process in ("exited", "not_started", "direct_child_stopped") else "unknown")
     new_cwd = res.get("cwd")
     if persist_cwd and new_cwd and new_cwd != cur_cwd:
         update_caller_session(cwd_updates={target: new_cwd})
@@ -5080,8 +5680,31 @@ def _exec_remote_shell(
     return int(res.get("exit_code", 0))
 
 
-def _handle_mgmt_command(cmd: str, args: list[str], explicit_to: str = "") -> int:
+def _handle_mgmt_command(
+    cmd: str,
+    args: list[str],
+    explicit_to: str = "",
+    exec_timeout: float = 120.0,
+    explicit_shell: str = "",
+) -> int:
     if cmd not in _MGMT_COMMANDS:
+        node_hint = explicit_to or "<node>"
+        parts = cmd.split(None, 1)
+        head = parts[0] if parts else cmd
+        if head == "exec":
+            sys.stderr.write(
+                f"[rmcp] unknown management command ':{cmd}'.\n"
+                f'没有 :exec，直接传命令即可: rmcp --to {node_hint} "<command>"\n'
+            )
+            return 2
+        if len(parts) > 1 and head in _MGMT_COMMANDS:
+            example_arg = parts[1].strip() or "<arg>"
+            sys.stderr.write(
+                f"[rmcp] unknown management command ':{cmd}'.\n"
+                f"管理命令 ':{head}' 必须与参数分开传，不要包进同一个引号，"
+                f"例如: rmcp --to {node_hint} :{head} {example_arg}\n"
+            )
+            return 2
         sys.stderr.write(f"[rmcp] unknown management command ':{cmd}'. Run `rmcp :help` for usage.\n")
         return 2
 
@@ -5094,9 +5717,77 @@ def _handle_mgmt_command(cmd: str, args: list[str], explicit_to: str = "") -> in
 
     if cmd in ("repl", "shell"):
         init_tgt = args[0] if args else ""
-        return run_repl(initial_target=init_tgt, pinned_to=explicit_to)
+        return run_repl(initial_target=init_tgt, pinned_to=explicit_to, pinned_shell=explicit_shell)
 
     state = load_router_state()
+
+    if cmd == "default-shell":
+        all_shells = get_all_shells(state)
+        custom_shells = normalize_custom_shells(state.get("shells"))
+        if not args and not explicit_to:
+            configured: dict[str, str] = {}
+            for k, v in (state.get("peers") or {}).items():
+                if isinstance(v, dict) and v.get("default_shell"):
+                    configured[k] = str(v["default_shell"])
+            for k, v in (state.get("routes") or {}).items():
+                if isinstance(v, dict) and v.get("default_shell") and k not in configured:
+                    configured[k] = str(v["default_shell"])
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "default_shells": configured,
+                        "builtin_shells": sorted(BUILTIN_SHELLS.keys()),
+                        "custom_shells": sorted(custom_shells.keys()),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
+        if (len(args) == 1 and not explicit_to) or (len(args) == 0 and explicit_to):
+            node = args[0] if args else explicit_to
+            rec = _find_target_record(node, state)
+            if rec is None:
+                sys.stderr.write(f"[rmcp] unknown node '{node}' (not found in peers or routes; run `rmcp :nodes`)\n")
+                return 1
+            ds = str(rec[2].get("default_shell") or "")
+            print(
+                json.dumps(
+                    {"ok": True, "node": rec[1], "default_shell": ds, "effective": ds or "(native default)"},
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
+        node, shell_raw = (args[0], args[1]) if len(args) >= 2 else (explicit_to, args[0])
+        shell_s = shell_raw.strip()
+        is_clear = shell_s.lower() in SHELL_CLEAR_KEYWORDS
+        resolved_shell = ""
+        if not is_clear:
+            try:
+                resolved_shell = resolve_shell_name(shell_s, all_shells)
+            except ValueError as e:
+                sys.stderr.write(f"[rmcp] {e}\n")
+                return 2
+        with _STATE_LOCK:
+            topo = load_topology_state()
+            rec = _find_target_record(node, topo)
+            if rec is None:
+                sys.stderr.write(f"[rmcp] unknown node '{node}' (not found in peers or routes; run `rmcp :nodes`)\n")
+                return 1
+            _, key, entry = rec
+            if is_clear:
+                entry.pop("default_shell", None)
+                save_topology_state(topo)
+                print(json.dumps({"ok": True, "node": key, "default_shell": "", "cleared": True}, indent=2, ensure_ascii=False))
+            else:
+                entry["default_shell"] = resolved_shell
+                save_topology_state(topo)
+                print(json.dumps({"ok": True, "node": key, "default_shell": resolved_shell}, indent=2, ensure_ascii=False))
+        return 0
 
     if cmd == "services":
         do_probe, _, args = _pop_flag(args, "--probe", False)
@@ -5120,7 +5811,9 @@ def _handle_mgmt_command(cmd: str, args: list[str], explicit_to: str = "") -> in
             sys.stderr.write("Usage: rmcp :local <command...>\n")
             return 2
         cmd_str = _format_passthrough_cmd(args, IS_WINDOWS)
-        return _exec_remote_shell("self", cmd_str, state, exec_timeout=120.0, persist_cwd=False)
+        return _exec_remote_shell(
+            "self", cmd_str, state, exec_timeout=exec_timeout, persist_cwd=False, explicit_shell=explicit_shell
+        )
 
     if cmd in ("id", "whoami"):
         show_tok, _, args = _pop_flag(args, "--show-token", False)
@@ -5209,6 +5902,18 @@ def _handle_mgmt_command(cmd: str, args: list[str], explicit_to: str = "") -> in
             "reverse_peers": local_revs,
             "cwds": state.get("cwds") or {},
         }
+        default_shells: dict[str, str] = {}
+        for k, v in (state.get("peers") or {}).items():
+            if isinstance(v, dict) and v.get("default_shell"):
+                default_shells[k] = str(v["default_shell"])
+        for k, v in (state.get("routes") or {}).items():
+            if isinstance(v, dict) and v.get("default_shell") and k not in default_shells:
+                default_shells[k] = str(v["default_shell"])
+        if default_shells:
+            summary["default_shells"] = default_shells
+        custom_shells = normalize_custom_shells(state.get("shells"))
+        if custom_shells:
+            summary["custom_shells"] = sorted(custom_shells.keys())
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return 0
 
@@ -5617,13 +6322,21 @@ def _handle_mgmt_command(cmd: str, args: list[str], explicit_to: str = "") -> in
         if len(args) < 2:
             sys.stderr.write("Usage: rmcp :upload <local_path> <remote_path>\n")
             return 2
-        return _cli_upload(target, args[0], args[1], cwd=cur_cwd)
+        return _cli_upload(target, args[0], args[1], cwd=cur_cwd, timeout=exec_timeout)
 
     if cmd == "download":
+        no_resume, _, args = _pop_flag(args, "--no-resume", False)
         if len(args) < 2:
-            sys.stderr.write("Usage: rmcp :download <remote_path> <local_path>\n")
+            sys.stderr.write("Usage: rmcp :download <remote_path> <local_path> [--no-resume]\n")
             return 2
-        return _cli_download(target, args[0], args[1], cwd=cur_cwd)
+        return _cli_download(
+            target,
+            args[0],
+            args[1],
+            cwd=cur_cwd,
+            timeout=exec_timeout,
+            resume=not no_resume,
+        )
 
     if cmd in ("ps", "proclist"):
         resp = send_action(target, "list", {})
@@ -5831,6 +6544,7 @@ def run_repl(
     initial_target: str = "",
     pinned_to: str = "",
     exec_timeout: float = 120.0,
+    pinned_shell: str = "",
 ) -> int:
     """Interactive REPL shell with persistent multi-hop pipes, history, and `:mgmt` commands."""
     is_tty = _is_interactive_tty()
@@ -5922,10 +6636,15 @@ def run_repl(
                             )
                         continue
 
-                    # 2. Check optional leading `--to` / `--timeout` or `:mgmt` command
+                    # 2. Check optional leading `--to` / `--timeout` / `--shell` or `:mgmt` command
                     line_to = pinned_to
                     line_timeout = exec_timeout
-                    if stripped.startswith("--to") or stripped.startswith("--timeout"):
+                    line_shell = pinned_shell
+                    if (
+                        stripped.startswith("--to")
+                        or stripped.startswith("--timeout")
+                        or stripped.startswith("--shell")
+                    ):
                         parts = _split_repl_args(stripped)
                         idx = 0
                         while idx < len(parts):
@@ -5945,19 +6664,35 @@ def run_repl(
                                 line_timeout = float(parts[idx].split("=", 1)[1])
                                 idx += 1
                                 continue
+                            if parts[idx] == "--shell" and idx + 1 < len(parts):
+                                line_shell = parts[idx + 1]
+                                idx += 2
+                                continue
+                            if parts[idx].startswith("--shell="):
+                                line_shell = parts[idx].split("=", 1)[1]
+                                idx += 1
+                                continue
                             break
                         rem_parts = parts[idx:]
                         if not rem_parts:
                             continue
                         mcmd = _detect_mgmt_command(rem_parts[0])
                         if mcmd is not None:
-                            last_rc = _handle_mgmt_command(mcmd, rem_parts[1:], explicit_to=line_to)
+                            last_rc = _handle_mgmt_command(
+                                mcmd,
+                                rem_parts[1:],
+                                explicit_to=line_to,
+                                exec_timeout=line_timeout,
+                                explicit_shell=line_shell,
+                            )
                             if mcmd in ("use", "to", "connect") and last_rc == 0:
                                 pinned_to = ""
                             continue
                         tgt = _resolve_active_target(line_to, state)
                         cmd_str = _format_passthrough_cmd(rem_parts, _is_target_windows(tgt, state))
-                        last_rc = _exec_remote_shell(tgt, cmd_str, state, exec_timeout=line_timeout)
+                        last_rc = _exec_remote_shell(
+                            tgt, cmd_str, state, exec_timeout=line_timeout, explicit_shell=line_shell
+                        )
                         continue
 
                     tokens = _split_repl_args(stripped) if stripped.startswith(":") else []
@@ -5969,7 +6704,13 @@ def run_repl(
                                 if last_rc == 0:
                                     pinned_to = ""
                             continue
-                        last_rc = _handle_mgmt_command(mgmt_cmd, tokens[1:], explicit_to=line_to)
+                        last_rc = _handle_mgmt_command(
+                            mgmt_cmd,
+                            tokens[1:],
+                            explicit_to=line_to,
+                            exec_timeout=line_timeout,
+                            explicit_shell=line_shell,
+                        )
                         sys.stdout.flush()
                         sys.stderr.flush()
                         if mgmt_cmd in ("use", "to", "connect") and last_rc == 0:
@@ -5977,7 +6718,9 @@ def run_repl(
                         continue
 
                     # 3. Raw shell command pass-through (pipes |, &&, >, quotes all intact!)
-                    last_rc = _exec_remote_shell(cur_target, stripped, state, exec_timeout=line_timeout)
+                    last_rc = _exec_remote_shell(
+                        cur_target, stripped, state, exec_timeout=line_timeout, explicit_shell=line_shell
+                    )
                 except KeyboardInterrupt:
                     close_all_stdio_sessions()
                     sys.stderr.write("\n^C [interrupted]\n")
@@ -6031,8 +6774,9 @@ def cli_main(argv: list[str] | None = None) -> int:
         print(f"rmcp {VERSION} ({CODE_HASH})")
         return 0
 
-    # 2. Optional leading `--to <target>`, `--timeout <sec>`, or `--session <name>` before command
+    # 2. Optional leading `--to <target>`, `--shell <name>`, `--timeout <sec>`, or `--session <name>`
     explicit_to = ""
+    explicit_shell = ""
     exec_timeout = 120.0
     sess_override = ""
     idx = 0
@@ -6043,6 +6787,14 @@ def cli_main(argv: list[str] | None = None) -> int:
             continue
         if raw[idx].startswith("--to="):
             explicit_to = raw[idx].split("=", 1)[1]
+            idx += 1
+            continue
+        if raw[idx] == "--shell" and idx + 1 < len(raw):
+            explicit_shell = raw[idx + 1]
+            idx += 2
+            continue
+        if raw[idx].startswith("--shell="):
+            explicit_shell = raw[idx].split("=", 1)[1]
             idx += 1
             continue
         if raw[idx] == "--timeout" and idx + 1 < len(raw):
@@ -6070,23 +6822,36 @@ def cli_main(argv: list[str] | None = None) -> int:
         rem = raw[idx:]
         if not rem:
             if _is_interactive_tty():
-                return run_repl(pinned_to=explicit_to, exec_timeout=exec_timeout)
+                return run_repl(pinned_to=explicit_to, exec_timeout=exec_timeout, pinned_shell=explicit_shell)
             _print_help()
             return 0
 
         if rem[0] in ("-i", "--repl", "--interactive"):
             init_tgt = rem[1] if len(rem) > 1 else ""
-            return run_repl(initial_target=init_tgt, pinned_to=explicit_to, exec_timeout=exec_timeout)
+            return run_repl(
+                initial_target=init_tgt,
+                pinned_to=explicit_to,
+                exec_timeout=exec_timeout,
+                pinned_shell=explicit_shell,
+            )
 
         # 3. Colon management command (`:use`, `:nodes`, ...) vs normal shell command pass-through
         mgmt_cmd = _detect_mgmt_command(rem[0])
         if mgmt_cmd is not None:
-            return _handle_mgmt_command(mgmt_cmd, rem[1:], explicit_to=explicit_to)
+            return _handle_mgmt_command(
+                mgmt_cmd,
+                rem[1:],
+                explicit_to=explicit_to,
+                exec_timeout=exec_timeout,
+                explicit_shell=explicit_shell,
+            )
 
         state = load_router_state()
         target = _resolve_active_target(explicit_to, state)
         cmd_str = _format_passthrough_cmd(rem, _is_target_windows(target, state))
-        return _exec_remote_shell(target, cmd_str, state, exec_timeout=exec_timeout)
+        return _exec_remote_shell(
+            target, cmd_str, state, exec_timeout=exec_timeout, explicit_shell=explicit_shell
+        )
     finally:
         _SESSION_OVERRIDE = prev_sess
 
