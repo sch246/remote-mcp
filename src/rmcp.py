@@ -91,28 +91,33 @@ CODE_HASH = compute_code_hash()
 
 CAPABILITIES: tuple[str, ...] = ("exec_shell",)
 
+CMD_MAX_CMDLINE_LEN = 8000  # Headroom under Windows cmd.exe 8191-char limit
+PS_ENCODED_MAX_LEN = 24000
 PS_UTF8_PREAMBLE = (
     "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
     "$OutputEncoding = [System.Text.Encoding]::UTF8;\n"
+)
+PS_UTF8_STDIN_BOOTSTRAP = (
+    "$__s=[System.IO.StreamReader]::new("
+    "[Console]::OpenStandardInput(),[System.Text.Encoding]::UTF8"
+    ").ReadToEnd();&([scriptblock]::Create($__s))"
 )
 VALID_SHELL_MODES: tuple[str, ...] = ("file", "stdin", "arg", "ps_encoded")
 SHELL_CLEAR_KEYWORDS: tuple[str, ...] = ("clear", "default", "none")
 
 BUILTIN_SHELLS: dict[str, dict] = {
     "cmd": {
-        "argv": ["cmd.exe", "/d", "/c"],
-        "mode": "file",
-        "ext": ".cmd",
-        "preamble": "@chcp 65001 >nul\r\n",
+        "argv": ["cmd.exe", "/d", "/s", "/c"],
+        "mode": "arg",
     },
     "powershell": {
-        "argv": ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand"],
-        "mode": "ps_encoded",
+        "argv": ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", PS_UTF8_STDIN_BOOTSTRAP],
+        "mode": "stdin",
         "preamble": PS_UTF8_PREAMBLE,
     },
     "pwsh": {
-        "argv": ["pwsh", "-NoProfile", "-NonInteractive", "-EncodedCommand"],
-        "mode": "ps_encoded",
+        "argv": ["pwsh", "-NoProfile", "-NonInteractive", "-Command", PS_UTF8_STDIN_BOOTSTRAP],
+        "mode": "stdin",
         "preamble": PS_UTF8_PREAMBLE,
     },
     "bash": {
@@ -1124,9 +1129,17 @@ def _wrap_command_for_legacy_remote(
     mode = spec["mode"]
     argv = list(spec["argv"])
     preamble = spec.get("preamble") or ""
-    if mode == "ps_encoded":
+    if mode == "ps_encoded" or (shell_name in ("powershell", "pwsh") and mode == "stdin"):
         encoded = base64.b64encode((preamble + command).encode("utf-16le")).decode("ascii")
-        cmd_argv = [encoded if a == "{encoded}" else a for a in argv] if "{encoded}" in argv else [*argv, encoded]
+        if len(encoded) > PS_ENCODED_MAX_LEN:
+            raise ValueError(
+                f"shell '{shell_name}' command too long ({len(encoded)} chars > {PS_ENCODED_MAX_LEN} limit) "
+                f"for legacy remote '{target}'; upgrade rmcp.py on '{target}' first (e.g. `rmcp :upgrade {target}`)"
+            )
+        if mode == "ps_encoded":
+            cmd_argv = [encoded if a == "{encoded}" else a for a in argv] if "{encoded}" in argv else [*argv, encoded]
+        else:
+            cmd_argv = [argv[0], "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
         return subprocess.list2cmdline(cmd_argv) if target_is_win else " ".join(shlex.quote(a) for a in cmd_argv)
     if shell_name in ("bash", "sh", "zsh"):
         exe = argv[0]
@@ -1143,6 +1156,132 @@ def _wrap_command_for_legacy_remote(
         f"shell '{shell_name}' (mode='{mode}') requires native exec_shell support on remote node '{target}'; "
         f"sync/upgrade rmcp.py on '{target}' first (e.g. `rmcp :upgrade {target}`)"
     )
+
+
+from execution import SafeExecError, run_local_exec
+
+
+def _ensure_win_utf8_console() -> bool:
+    """Try switching attached Windows console CP to UTF-8 (65001).
+
+    Returns True when no chcp fallback is needed (already 65001 or no console attached).
+    """
+    if not IS_WINDOWS:
+        return True
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        cur_out = int(k32.GetConsoleOutputCP())
+        if cur_out == 0:
+            # No attached console (e.g. detached daemon); chcp would fail and clobber ERRORLEVEL.
+            return True
+        if cur_out != 65001:
+            k32.SetConsoleCP(65001)
+            k32.SetConsoleOutputCP(65001)
+            cur_out = int(k32.GetConsoleOutputCP())
+        return cur_out == 65001
+    except Exception:
+        return True
+
+
+def _cmd_has_trailing_unescaped_caret(cmd_str: str) -> bool:
+    n = 0
+    for ch in reversed(cmd_str):
+        if ch == "^":
+            n += 1
+        else:
+            break
+    return (n % 2) == 1
+
+
+def _cmd_can_group(cmd_str: str) -> bool:
+    """Return True when wrapping cmd_str in (...) is syntactically safe in cmd.exe."""
+    in_quote = False
+    depth = 0
+    at_cmd_start = True
+    i = 0
+    n = len(cmd_str)
+    while i < n:
+        ch = cmd_str[i]
+        if in_quote:
+            if ch == '"':
+                in_quote = False
+            i += 1
+            continue
+        if ch == "^":
+            i += 2
+            at_cmd_start = False
+            continue
+        if ch == '"':
+            in_quote = True
+            at_cmd_start = False
+            i += 1
+            continue
+        if ch in " \t":
+            i += 1
+            continue
+        if at_cmd_start:
+            if cmd_str[i : i + 2] == "::":
+                return False
+            if cmd_str[i : i + 3].lower() == "rem" and (i + 3 == n or cmd_str[i + 3] in " \t&|<>()"):
+                return False
+            if ch == "@":
+                i += 1
+                continue
+        if ch == "(":
+            depth += 1
+            at_cmd_start = True
+            i += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+            at_cmd_start = False
+            i += 1
+            continue
+        if ch in "&|":
+            at_cmd_start = True
+            i += 1
+            continue
+        at_cmd_start = False
+        i += 1
+    return (not in_quote) and depth == 0
+
+
+def _build_win_cmd_cmdline(command: str, pwd_marker: str, need_chcp: bool = False) -> str:
+    """Build a file-less Windows `cmd.exe /d /s /c` raw command line."""
+    if "\x00" in command:
+        raise SafeExecError("cmd command contains NUL byte; rejected before launch")
+    stripped = command.strip("\r\n")
+    if "\n" in stripped or "\r" in stripped:
+        raise SafeExecError(
+            "cmd does not support multi-line scripts without temporary batch files; "
+            "retry with --shell powershell, --shell pwsh, or --shell bash (or chain single-line commands with && / &)"
+        )
+    if _cmd_has_trailing_unescaped_caret(stripped):
+        raise SafeExecError(
+            "cmd command cannot end with an unescaped '^' caret; "
+            "retry with --shell powershell or --shell pwsh"
+        )
+    prefix = "chcp 65001>nul&" if need_chcp else ""
+    if not stripped.strip():
+        raw = f'cmd.exe /d /s /c "{prefix}echo(&echo {pwd_marker}:%CD%"'
+    else:
+        body = f"({stripped})" if _cmd_can_group(stripped) else stripped
+        raw = (
+            f'cmd.exe /d /s /c "{prefix}{body}'
+            f'&call set __RMCP_EC=^%ERRORLEVEL^%'
+            f'&echo('
+            f'&call echo {pwd_marker}:^%CD^%'
+            f'&call exit /b ^%__RMCP_EC^%"'
+        )
+    if len(raw) > CMD_MAX_CMDLINE_LEN:
+        raise SafeExecError(
+            f"cmd command too long ({len(raw)} chars > {CMD_MAX_CMDLINE_LEN} limit) without temporary batch files; "
+            "retry with --shell powershell, --shell pwsh, or --shell bash"
+        )
+    return raw
 
 
 def _build_shell_exec_plan(
@@ -1162,22 +1301,9 @@ def _build_shell_exec_plan(
     is_native_posix = (not IS_WINDOWS) and not shell_spec and (not shell_name or (shell_name.lower() == "sh" and "sh" not in custom_shells))
 
     if is_native_win:
-        tdir = Path(_tempfile.gettempdir())
-        user_bat = tdir / f"rmcp_u_{os.getpid()}_{tag}.cmd"
-        wrap_bat = tdir / f"rmcp_w_{os.getpid()}_{tag}.cmd"
-        tmp_files.extend([user_bat, wrap_bat])
-        user_bat.write_bytes(f"@chcp 65001 >nul\r\n{command}\r\n".encode("utf-8"))
-        wrap_bat.write_bytes(
-            (
-                "@echo off\r\n"
-                "chcp 65001 >nul\r\n"
-                f'call "{user_bat}"\r\n'
-                "set __RMCP_EC=%ERRORLEVEL%\r\n"
-                f"echo {pwd_marker}:%CD%\r\n"
-                "exit /b %__RMCP_EC%\r\n"
-            ).encode("utf-8")
-        )
-        return (["cmd.exe", "/d", "/c", str(wrap_bat)], False, None, False)
+        utf8_ready = _ensure_win_utf8_console()
+        raw_cmdline = _build_win_cmd_cmdline(command, pwd_marker, need_chcp=not utf8_ready)
+        return (raw_cmdline, False, None, True)
 
     if is_native_posix:
         script = (
@@ -1203,7 +1329,7 @@ def _build_shell_exec_plan(
         is_custom = False
     else:
         avail = ", ".join(sorted({*BUILTIN_SHELLS.keys(), *custom_shells.keys()}))
-        raise ValueError(f"unknown shell '{shell_name}' (available: {avail})")
+        raise SafeExecError(f"unknown shell '{shell_name}' (available: {avail})")
 
     argv = list(spec["argv"])
     mode = spec["mode"]
@@ -1219,7 +1345,7 @@ def _build_shell_exec_plan(
             "exit $__rmcp_ec\n"
         )
         strip_marker_nl = True
-    elif not is_custom and low in ("powershell", "pwsh") and mode == "ps_encoded":
+    elif not is_custom and low in ("powershell", "pwsh") and mode in ("stdin", "ps_encoded"):
         payload = (
             f"{preamble}"
             "$global:LASTEXITCODE = $null\n"
@@ -1246,18 +1372,13 @@ def _build_shell_exec_plan(
         return (cmd_argv, False, None, strip_marker_nl)
     # mode == "ps_encoded"
     encoded = base64.b64encode(payload.encode("utf-16le")).decode("ascii")
-    if len(encoded) > 24000 and any(a.lower() in ("-encodedcommand", "-enc", "-e") for a in argv):
-        tf = Path(_tempfile.gettempdir()) / f"rmcp_s_{os.getpid()}_{tag}.ps1"
-        tmp_files.append(tf)
-        tf.write_bytes(payload.encode("utf-8-sig"))
-        cmd_argv = ["-File" if a.lower() in ("-encodedcommand", "-enc", "-e") else a for a in argv]
-        cmd_argv = [str(tf) if a == "{encoded}" else a for a in cmd_argv] if "{encoded}" in cmd_argv else [*cmd_argv, str(tf)]
-        return (cmd_argv, False, None, strip_marker_nl)
+    if len(encoded) > PS_ENCODED_MAX_LEN:
+        raise SafeExecError(
+            f"ps_encoded command too long ({len(encoded)} chars > {PS_ENCODED_MAX_LEN} limit) without temporary .ps1 files; "
+            "use built-in --shell powershell or --shell pwsh (UTF-8 stdin)"
+        )
     cmd_argv = [encoded if a == "{encoded}" else a for a in argv] if "{encoded}" in argv else [*argv, encoded]
     return (cmd_argv, False, None, strip_marker_nl)
-
-
-from execution import run_local_exec
 
 
 def _run_local_exec(

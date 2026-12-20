@@ -90,28 +90,33 @@ CODE_HASH = compute_code_hash()
 
 CAPABILITIES: tuple[str, ...] = ("exec_shell",)
 
+CMD_MAX_CMDLINE_LEN = 8000  # Headroom under Windows cmd.exe 8191-char limit
+PS_ENCODED_MAX_LEN = 24000
 PS_UTF8_PREAMBLE = (
     "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
     "$OutputEncoding = [System.Text.Encoding]::UTF8;\n"
+)
+PS_UTF8_STDIN_BOOTSTRAP = (
+    "$__s=[System.IO.StreamReader]::new("
+    "[Console]::OpenStandardInput(),[System.Text.Encoding]::UTF8"
+    ").ReadToEnd();&([scriptblock]::Create($__s))"
 )
 VALID_SHELL_MODES: tuple[str, ...] = ("file", "stdin", "arg", "ps_encoded")
 SHELL_CLEAR_KEYWORDS: tuple[str, ...] = ("clear", "default", "none")
 
 BUILTIN_SHELLS: dict[str, dict] = {
     "cmd": {
-        "argv": ["cmd.exe", "/d", "/c"],
-        "mode": "file",
-        "ext": ".cmd",
-        "preamble": "@chcp 65001 >nul\r\n",
+        "argv": ["cmd.exe", "/d", "/s", "/c"],
+        "mode": "arg",
     },
     "powershell": {
-        "argv": ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand"],
-        "mode": "ps_encoded",
+        "argv": ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", PS_UTF8_STDIN_BOOTSTRAP],
+        "mode": "stdin",
         "preamble": PS_UTF8_PREAMBLE,
     },
     "pwsh": {
-        "argv": ["pwsh", "-NoProfile", "-NonInteractive", "-EncodedCommand"],
-        "mode": "ps_encoded",
+        "argv": ["pwsh", "-NoProfile", "-NonInteractive", "-Command", PS_UTF8_STDIN_BOOTSTRAP],
+        "mode": "stdin",
         "preamble": PS_UTF8_PREAMBLE,
     },
     "bash": {
@@ -1123,9 +1128,17 @@ def _wrap_command_for_legacy_remote(
     mode = spec["mode"]
     argv = list(spec["argv"])
     preamble = spec.get("preamble") or ""
-    if mode == "ps_encoded":
+    if mode == "ps_encoded" or (shell_name in ("powershell", "pwsh") and mode == "stdin"):
         encoded = base64.b64encode((preamble + command).encode("utf-16le")).decode("ascii")
-        cmd_argv = [encoded if a == "{encoded}" else a for a in argv] if "{encoded}" in argv else [*argv, encoded]
+        if len(encoded) > PS_ENCODED_MAX_LEN:
+            raise ValueError(
+                f"shell '{shell_name}' command too long ({len(encoded)} chars > {PS_ENCODED_MAX_LEN} limit) "
+                f"for legacy remote '{target}'; upgrade rmcp.py on '{target}' first (e.g. `rmcp :upgrade {target}`)"
+            )
+        if mode == "ps_encoded":
+            cmd_argv = [encoded if a == "{encoded}" else a for a in argv] if "{encoded}" in argv else [*argv, encoded]
+        else:
+            cmd_argv = [argv[0], "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
         return subprocess.list2cmdline(cmd_argv) if target_is_win else " ".join(shlex.quote(a) for a in cmd_argv)
     if shell_name in ("bash", "sh", "zsh"):
         exe = argv[0]
@@ -1144,118 +1157,6 @@ def _wrap_command_for_legacy_remote(
     )
 
 
-def _build_shell_exec_plan(
-    command: str,
-    shell: str | None,
-    shell_spec: dict | None,
-    tag: str,
-    pwd_marker: str,
-    tmp_files: list[Path],
-) -> tuple[str | list[str], bool, bytes | None, bool]:
-    """Return `(popen_cmd, use_shell, stdin_bytes, strip_marker_newline)` for `_run_local_exec`."""
-    import tempfile as _tempfile
-
-    shell_name = (shell or "").strip()
-    custom_shells = normalize_custom_shells(load_topology_state().get("shells"))
-    is_native_win = IS_WINDOWS and not shell_spec and (not shell_name or (shell_name.lower() == "cmd" and "cmd" not in custom_shells))
-    is_native_posix = (not IS_WINDOWS) and not shell_spec and (not shell_name or (shell_name.lower() == "sh" and "sh" not in custom_shells))
-
-    if is_native_win:
-        tdir = Path(_tempfile.gettempdir())
-        user_bat = tdir / f"rmcp_u_{os.getpid()}_{tag}.cmd"
-        wrap_bat = tdir / f"rmcp_w_{os.getpid()}_{tag}.cmd"
-        tmp_files.extend([user_bat, wrap_bat])
-        user_bat.write_bytes(f"@chcp 65001 >nul\r\n{command}\r\n".encode("utf-8"))
-        wrap_bat.write_bytes(
-            (
-                "@echo off\r\n"
-                "chcp 65001 >nul\r\n"
-                f'call "{user_bat}"\r\n'
-                "set __RMCP_EC=%ERRORLEVEL%\r\n"
-                f"echo {pwd_marker}:%CD%\r\n"
-                "exit /b %__RMCP_EC%\r\n"
-            ).encode("utf-8")
-        )
-        return (["cmd.exe", "/d", "/c", str(wrap_bat)], False, None, False)
-
-    if is_native_posix:
-        script = (
-            f"{command}\n"
-            "__rmcp_ec=$?\n"
-            f'printf "\\n{pwd_marker}:%s\\n" "$PWD"\n'
-            "exit $__rmcp_ec"
-        )
-        return (script, True, None, True)
-
-    low = shell_name.lower()
-    if shell_name in custom_shells:
-        spec = custom_shells[shell_name]
-        is_custom = True
-    elif low in custom_shells:
-        spec = custom_shells[low]
-        is_custom = True
-    elif shell_spec is not None:
-        spec = validate_shell_spec(shell_spec)
-        is_custom = True
-    elif low in BUILTIN_SHELLS:
-        spec = BUILTIN_SHELLS[low]
-        is_custom = False
-    else:
-        avail = ", ".join(sorted({*BUILTIN_SHELLS.keys(), *custom_shells.keys()}))
-        raise ValueError(f"unknown shell '{shell_name}' (available: {avail})")
-
-    argv = list(spec["argv"])
-    mode = spec["mode"]
-    preamble = spec.get("preamble") or ""
-    payload = preamble + command
-    strip_marker_nl = False
-
-    if not is_custom and low in ("bash", "sh", "zsh") and mode == "stdin":
-        payload = (
-            f"{payload}\n"
-            "__rmcp_ec=$?\n"
-            f'printf "\\n{pwd_marker}:%s\\n" "$PWD"\n'
-            "exit $__rmcp_ec\n"
-        )
-        strip_marker_nl = True
-    elif not is_custom and low in ("powershell", "pwsh") and mode == "ps_encoded":
-        payload = (
-            f"{preamble}"
-            "$global:LASTEXITCODE = $null\n"
-            f"{command}\n"
-            "$__rmcp_ok = $?\n"
-            "$__rmcp_ec = if ($null -ne $global:LASTEXITCODE) { [int]$global:LASTEXITCODE } elseif ($__rmcp_ok) { 0 } else { 1 }\n"
-            f'[Console]::WriteLine("`n{pwd_marker}:$((Get-Location).Path)")\n'
-            "exit $__rmcp_ec\n"
-        )
-        strip_marker_nl = True
-
-    if mode == "stdin":
-        return (argv, False, payload.encode("utf-8"), strip_marker_nl)
-    if mode == "arg":
-        cmd_argv = [payload if a == "{command}" else a for a in argv] if "{command}" in argv else [*argv, payload]
-        return (cmd_argv, False, None, strip_marker_nl)
-    if mode == "file":
-        ext = spec.get("ext") or ".txt"
-        tf = Path(_tempfile.gettempdir()) / f"rmcp_s_{os.getpid()}_{tag}{ext}"
-        tmp_files.append(tf)
-        enc = "utf-8-sig" if ext.lower() == ".ps1" else "utf-8"
-        tf.write_bytes(payload.encode(enc))
-        cmd_argv = [str(tf) if a == "{file}" else a for a in argv] if "{file}" in argv else [*argv, str(tf)]
-        return (cmd_argv, False, None, strip_marker_nl)
-    # mode == "ps_encoded"
-    encoded = base64.b64encode(payload.encode("utf-16le")).decode("ascii")
-    if len(encoded) > 24000 and any(a.lower() in ("-encodedcommand", "-enc", "-e") for a in argv):
-        tf = Path(_tempfile.gettempdir()) / f"rmcp_s_{os.getpid()}_{tag}.ps1"
-        tmp_files.append(tf)
-        tf.write_bytes(payload.encode("utf-8-sig"))
-        cmd_argv = ["-File" if a.lower() in ("-encodedcommand", "-enc", "-e") else a for a in argv]
-        cmd_argv = [str(tf) if a == "{encoded}" else a for a in cmd_argv] if "{encoded}" in cmd_argv else [*cmd_argv, str(tf)]
-        return (cmd_argv, False, None, strip_marker_nl)
-    cmd_argv = [encoded if a == "{encoded}" else a for a in argv] if "{encoded}" in argv else [*argv, encoded]
-    return (cmd_argv, False, None, strip_marker_nl)
-
-
 # BEGIN src/execution.py
 """Own process I/O, cleanup and result classification; shell planning is injected."""
 import contextlib
@@ -1263,6 +1164,11 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
+
+
+class SafeExecError(ValueError):
+    """Controlled prepare/launch rejection message guaranteed free of user command content."""
+
 
 def run_local_exec(
     plan, is_windows,
@@ -1302,7 +1208,7 @@ def run_local_exec(
             shell=use_shell,
             cwd=workdir,
             env=child_env,
-            stdin=subprocess.PIPE if stdin_bytes is not None else None,
+            stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -1317,6 +1223,10 @@ def run_local_exec(
             code = 124
             timed_out = True
         missing = any(not tf.exists() for tf in tmp_files)
+    except SafeExecError as e:
+        return {"stdout": "", "stderr": str(e) + "\n", "exit_code": -1,
+                "cwd": workdir, "stage": stage, "actual_shell": actual_shell,
+                "process_state": "unknown" if stage == "wait" else "not_started"}
     except Exception as e:
         return {"stdout": "", "stderr": type(e).__name__ + "\n", "exit_code": -1,
                 "cwd": workdir, "stage": stage, "actual_shell": actual_shell,
@@ -1341,11 +1251,17 @@ def run_local_exec(
             clean_lines.append(line)
 
     cleaned_out = "".join(clean_lines)
-    # Remove the extra trailing newline injected before pwd_marker when present
-    if strip_marker_nl and not stdout_text.startswith(pwd_marker):
-        idx = stdout_text.rfind(f"\n{pwd_marker}:")
+    # Remove the extra trailing newline injected before pwd_marker when present (LF or CRLF)
+    if strip_marker_nl and not stdout_text.startswith(pwd_marker + ":"):
+        idx = stdout_text.rfind(f"\r\n{pwd_marker}:")
+        sep_len = 2
+        if idx == -1:
+            idx = stdout_text.rfind(f"\n{pwd_marker}:")
+            sep_len = 1
         if idx != -1:
-            cleaned_out = stdout_text[:idx]
+            line_end = stdout_text.find("\n", idx + sep_len)
+            tail = "" if line_end == -1 else stdout_text[line_end + 1 :]
+            cleaned_out = stdout_text[:idx] + tail
 
     return {
         "stdout": cleaned_out,
@@ -1359,6 +1275,226 @@ def run_local_exec(
     }
 
 # END src/execution.py
+
+
+def _ensure_win_utf8_console() -> bool:
+    """Try switching attached Windows console CP to UTF-8 (65001).
+
+    Returns True when no chcp fallback is needed (already 65001 or no console attached).
+    """
+    if not IS_WINDOWS:
+        return True
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        cur_out = int(k32.GetConsoleOutputCP())
+        if cur_out == 0:
+            # No attached console (e.g. detached daemon); chcp would fail and clobber ERRORLEVEL.
+            return True
+        if cur_out != 65001:
+            k32.SetConsoleCP(65001)
+            k32.SetConsoleOutputCP(65001)
+            cur_out = int(k32.GetConsoleOutputCP())
+        return cur_out == 65001
+    except Exception:
+        return True
+
+
+def _cmd_has_trailing_unescaped_caret(cmd_str: str) -> bool:
+    n = 0
+    for ch in reversed(cmd_str):
+        if ch == "^":
+            n += 1
+        else:
+            break
+    return (n % 2) == 1
+
+
+def _cmd_can_group(cmd_str: str) -> bool:
+    """Return True when wrapping cmd_str in (...) is syntactically safe in cmd.exe."""
+    in_quote = False
+    depth = 0
+    at_cmd_start = True
+    i = 0
+    n = len(cmd_str)
+    while i < n:
+        ch = cmd_str[i]
+        if in_quote:
+            if ch == '"':
+                in_quote = False
+            i += 1
+            continue
+        if ch == "^":
+            i += 2
+            at_cmd_start = False
+            continue
+        if ch == '"':
+            in_quote = True
+            at_cmd_start = False
+            i += 1
+            continue
+        if ch in " \t":
+            i += 1
+            continue
+        if at_cmd_start:
+            if cmd_str[i : i + 2] == "::":
+                return False
+            if cmd_str[i : i + 3].lower() == "rem" and (i + 3 == n or cmd_str[i + 3] in " \t&|<>()"):
+                return False
+            if ch == "@":
+                i += 1
+                continue
+        if ch == "(":
+            depth += 1
+            at_cmd_start = True
+            i += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+            at_cmd_start = False
+            i += 1
+            continue
+        if ch in "&|":
+            at_cmd_start = True
+            i += 1
+            continue
+        at_cmd_start = False
+        i += 1
+    return (not in_quote) and depth == 0
+
+
+def _build_win_cmd_cmdline(command: str, pwd_marker: str, need_chcp: bool = False) -> str:
+    """Build a file-less Windows `cmd.exe /d /s /c` raw command line."""
+    if "\x00" in command:
+        raise SafeExecError("cmd command contains NUL byte; rejected before launch")
+    stripped = command.strip("\r\n")
+    if "\n" in stripped or "\r" in stripped:
+        raise SafeExecError(
+            "cmd does not support multi-line scripts without temporary batch files; "
+            "retry with --shell powershell, --shell pwsh, or --shell bash (or chain single-line commands with && / &)"
+        )
+    if _cmd_has_trailing_unescaped_caret(stripped):
+        raise SafeExecError(
+            "cmd command cannot end with an unescaped '^' caret; "
+            "retry with --shell powershell or --shell pwsh"
+        )
+    prefix = "chcp 65001>nul&" if need_chcp else ""
+    if not stripped.strip():
+        raw = f'cmd.exe /d /s /c "{prefix}echo(&echo {pwd_marker}:%CD%"'
+    else:
+        body = f"({stripped})" if _cmd_can_group(stripped) else stripped
+        raw = (
+            f'cmd.exe /d /s /c "{prefix}{body}'
+            f'&call set __RMCP_EC=^%ERRORLEVEL^%'
+            f'&echo('
+            f'&call echo {pwd_marker}:^%CD^%'
+            f'&call exit /b ^%__RMCP_EC^%"'
+        )
+    if len(raw) > CMD_MAX_CMDLINE_LEN:
+        raise SafeExecError(
+            f"cmd command too long ({len(raw)} chars > {CMD_MAX_CMDLINE_LEN} limit) without temporary batch files; "
+            "retry with --shell powershell, --shell pwsh, or --shell bash"
+        )
+    return raw
+
+
+def _build_shell_exec_plan(
+    command: str,
+    shell: str | None,
+    shell_spec: dict | None,
+    tag: str,
+    pwd_marker: str,
+    tmp_files: list[Path],
+) -> tuple[str | list[str], bool, bytes | None, bool]:
+    """Return `(popen_cmd, use_shell, stdin_bytes, strip_marker_newline)` for `_run_local_exec`."""
+    import tempfile as _tempfile
+
+    shell_name = (shell or "").strip()
+    custom_shells = normalize_custom_shells(load_topology_state().get("shells"))
+    is_native_win = IS_WINDOWS and not shell_spec and (not shell_name or (shell_name.lower() == "cmd" and "cmd" not in custom_shells))
+    is_native_posix = (not IS_WINDOWS) and not shell_spec and (not shell_name or (shell_name.lower() == "sh" and "sh" not in custom_shells))
+
+    if is_native_win:
+        utf8_ready = _ensure_win_utf8_console()
+        raw_cmdline = _build_win_cmd_cmdline(command, pwd_marker, need_chcp=not utf8_ready)
+        return (raw_cmdline, False, None, True)
+
+    if is_native_posix:
+        script = (
+            f"{command}\n"
+            "__rmcp_ec=$?\n"
+            f'printf "\\n{pwd_marker}:%s\\n" "$PWD"\n'
+            "exit $__rmcp_ec"
+        )
+        return (script, True, None, True)
+
+    low = shell_name.lower()
+    if shell_name in custom_shells:
+        spec = custom_shells[shell_name]
+        is_custom = True
+    elif low in custom_shells:
+        spec = custom_shells[low]
+        is_custom = True
+    elif shell_spec is not None:
+        spec = validate_shell_spec(shell_spec)
+        is_custom = True
+    elif low in BUILTIN_SHELLS:
+        spec = BUILTIN_SHELLS[low]
+        is_custom = False
+    else:
+        avail = ", ".join(sorted({*BUILTIN_SHELLS.keys(), *custom_shells.keys()}))
+        raise SafeExecError(f"unknown shell '{shell_name}' (available: {avail})")
+
+    argv = list(spec["argv"])
+    mode = spec["mode"]
+    preamble = spec.get("preamble") or ""
+    payload = preamble + command
+    strip_marker_nl = False
+
+    if not is_custom and low in ("bash", "sh", "zsh") and mode == "stdin":
+        payload = (
+            f"{payload}\n"
+            "__rmcp_ec=$?\n"
+            f'printf "\\n{pwd_marker}:%s\\n" "$PWD"\n'
+            "exit $__rmcp_ec\n"
+        )
+        strip_marker_nl = True
+    elif not is_custom and low in ("powershell", "pwsh") and mode in ("stdin", "ps_encoded"):
+        payload = (
+            f"{preamble}"
+            "$global:LASTEXITCODE = $null\n"
+            f"{command}\n"
+            "$__rmcp_ok = $?\n"
+            "$__rmcp_ec = if ($null -ne $global:LASTEXITCODE) { [int]$global:LASTEXITCODE } elseif ($__rmcp_ok) { 0 } else { 1 }\n"
+            f'[Console]::WriteLine("`n{pwd_marker}:$((Get-Location).Path)")\n'
+            "exit $__rmcp_ec\n"
+        )
+        strip_marker_nl = True
+
+    if mode == "stdin":
+        return (argv, False, payload.encode("utf-8"), strip_marker_nl)
+    if mode == "arg":
+        cmd_argv = [payload if a == "{command}" else a for a in argv] if "{command}" in argv else [*argv, payload]
+        return (cmd_argv, False, None, strip_marker_nl)
+    if mode == "file":
+        ext = spec.get("ext") or ".txt"
+        tf = Path(_tempfile.gettempdir()) / f"rmcp_s_{os.getpid()}_{tag}{ext}"
+        tmp_files.append(tf)
+        enc = "utf-8-sig" if ext.lower() == ".ps1" else "utf-8"
+        tf.write_bytes(payload.encode(enc))
+        cmd_argv = [str(tf) if a == "{file}" else a for a in argv] if "{file}" in argv else [*argv, str(tf)]
+        return (cmd_argv, False, None, strip_marker_nl)
+    # mode == "ps_encoded"
+    encoded = base64.b64encode(payload.encode("utf-16le")).decode("ascii")
+    if len(encoded) > PS_ENCODED_MAX_LEN:
+        raise SafeExecError(
+            f"ps_encoded command too long ({len(encoded)} chars > {PS_ENCODED_MAX_LEN} limit) without temporary .ps1 files; "
+            "use built-in --shell powershell or --shell pwsh (UTF-8 stdin)"
+        )
+    cmd_argv = [encoded if a == "{encoded}" else a for a in argv] if "{encoded}" in argv else [*argv, encoded]
+    return (cmd_argv, False, None, strip_marker_nl)
 
 
 def _run_local_exec(

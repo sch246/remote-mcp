@@ -5,6 +5,11 @@ from pathlib import Path
 import secrets
 import subprocess
 
+
+class SafeExecError(ValueError):
+    """Controlled prepare/launch rejection message guaranteed free of user command content."""
+
+
 def run_local_exec(
     plan, is_windows,
     command: str,
@@ -43,7 +48,7 @@ def run_local_exec(
             shell=use_shell,
             cwd=workdir,
             env=child_env,
-            stdin=subprocess.PIPE if stdin_bytes is not None else None,
+            stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -58,6 +63,10 @@ def run_local_exec(
             code = 124
             timed_out = True
         missing = any(not tf.exists() for tf in tmp_files)
+    except SafeExecError as e:
+        return {"stdout": "", "stderr": str(e) + "\n", "exit_code": -1,
+                "cwd": workdir, "stage": stage, "actual_shell": actual_shell,
+                "process_state": "unknown" if stage == "wait" else "not_started"}
     except Exception as e:
         return {"stdout": "", "stderr": type(e).__name__ + "\n", "exit_code": -1,
                 "cwd": workdir, "stage": stage, "actual_shell": actual_shell,
@@ -82,11 +91,17 @@ def run_local_exec(
             clean_lines.append(line)
 
     cleaned_out = "".join(clean_lines)
-    # Remove the extra trailing newline injected before pwd_marker when present
-    if strip_marker_nl and not stdout_text.startswith(pwd_marker):
-        idx = stdout_text.rfind(f"\n{pwd_marker}:")
+    # Remove the extra trailing newline injected before pwd_marker when present (LF or CRLF)
+    if strip_marker_nl and not stdout_text.startswith(pwd_marker + ":"):
+        idx = stdout_text.rfind(f"\r\n{pwd_marker}:")
+        sep_len = 2
+        if idx == -1:
+            idx = stdout_text.rfind(f"\n{pwd_marker}:")
+            sep_len = 1
         if idx != -1:
-            cleaned_out = stdout_text[:idx]
+            line_end = stdout_text.find("\n", idx + sep_len)
+            tail = "" if line_end == -1 else stdout_text[line_end + 1 :]
+            cleaned_out = stdout_text[:idx] + tail
 
     return {
         "stdout": cleaned_out,
