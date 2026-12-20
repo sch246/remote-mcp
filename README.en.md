@@ -1,5 +1,7 @@
 # remote-mcp (English)
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 > 📖 **中文版 → [README.md](README.md)**
 
 ---
@@ -186,4 +188,4 @@ python tests/test_mcp_protocol.py  # real MCP stdio client -> server -> mock age
 
 ## License
 
-MIT. `agent.py` is a de-pi'd derivative of the remote-execution agent from the pi coding-agent project — see [NOTICE](NOTICE) for provenance.
+[MITNC-1.0](LICENSE) (MIT + NO CLAUDE). `agent.py` is a de-pi'd derivative of the remote-execution agent from the pi coding-agent project — upstream MIT notice and provenance are preserved in [NOTICE](NOTICE).

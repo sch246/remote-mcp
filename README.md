@@ -11,6 +11,8 @@
 
 # remote-mcp
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 跨平台（Linux & Windows）远程执行工具集，提供两种入口：
 
 1. **`rmcp.py`（零依赖单文件 CLI + 交互式 REPL + 多跳加密 Mesh 路由器 + 远端节点）** —— 同时兼顾单次调用 Bot 与人类交互终端：
@@ -183,4 +185,4 @@ python tests/test_mcp_protocol.py  # 真实 MCP stdio 客户端端到端测试
 
 ## 许可证
 
-MIT。`agent.py` 是 pi 编码代理项目里 remote-execution agent 的去 pi 化衍生品——来源见 [NOTICE](NOTICE)。
+[MITNC-1.0](LICENSE)（MIT + NO CLAUDE）。`agent.py` 是 pi 编码代理项目里 remote-execution agent 的去 pi 化衍生品——上游 MIT 声明与来源保留于 [NOTICE](NOTICE)。
