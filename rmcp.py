@@ -5496,7 +5496,8 @@ def _discover_target_daemon_layout(
                     break
             if not script_path:
                 sep = "\\" if pinfo.get("is_windows") else "/"
-                script_path = f"{cwd.rstrip('/\\')}{sep}agent.py" if cwd else "~/.rmcp/rmcp.py"
+                clean_cwd = cwd.rstrip("/\\") if cwd else ""
+                script_path = f"{clean_cwd}{sep}agent.py" if clean_cwd else "~/.rmcp/rmcp.py"
 
     return {
         "is_http": is_http,

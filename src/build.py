@@ -23,7 +23,31 @@ def render():
         raise ValueError('missing module imports')
     result = ''.join(lines).encode('utf-8')
     compile(result, 'rmcp.py', 'exec')
+    _check_py310_compat(result.decode('utf-8'))
     return result
+
+
+def _check_py310_compat(source: str) -> None:
+    """Fail build if PEP 701 (Python 3.12+) f-string syntax slips in."""
+    tree = ast.parse(source, filename='rmcp.py', feature_version=(3, 10))
+    byte_lines = [ln.encode('utf-8') for ln in source.splitlines()]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr):
+            for val in node.values:
+                if isinstance(val, ast.FormattedValue):
+                    expr = val.value
+                    if expr.lineno == expr.end_lineno:
+                        raw = byte_lines[expr.lineno - 1][expr.col_offset:expr.end_col_offset]
+                    else:
+                        parts = [byte_lines[expr.lineno - 1][expr.col_offset:]]
+                        parts.extend(byte_lines[expr.lineno:expr.end_lineno - 1])
+                        parts.append(byte_lines[expr.end_lineno - 1][:expr.end_col_offset])
+                        raw = b'\n'.join(parts)
+                    seg = raw.decode('utf-8', errors='replace')
+                    if '\\' in seg:
+                        raise SyntaxError(
+                            f'Python 3.10/3.11 incompatible backslash in f-string expr at line {expr.lineno}: {seg}'
+                        )
 
 
 if __name__ == '__main__':

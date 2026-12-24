@@ -206,11 +206,13 @@ if ($Dial) {
     if ($Alias) { $dialArgs += @("--alias", $Alias) }
     if ($Watchdog) { $dialArgs += "--watchdog" }
     & $PyExe $ScriptPath @dialArgs
+    if ($LASTEXITCODE -ne 0) { throw "rmcp :dial failed (exit code $LASTEXITCODE)" }
     if ($Autostart) {
         $asArgs = @(":autostart", "on", "--dial", $Dial, "--token", $Token, "--local")
         if ($Alias) { $asArgs += @("--alias", $Alias) }
         if ($Hidden) { $asArgs += "--hidden" }
         & $PyExe $ScriptPath @asArgs
+        if ($LASTEXITCODE -ne 0) { throw "rmcp :autostart failed (exit code $LASTEXITCODE)" }
     }
     return
 }
@@ -238,6 +240,7 @@ if ($AllowRelay) { $listenArgs += @("--allow-relay", $AllowRelay) }
 if ($Watchdog) { $listenArgs += "--watchdog" }
 
 $outRaw = (& $PyExe $ScriptPath @listenArgs) -join "`n"
+if ($LASTEXITCODE -ne 0) { throw "rmcp :listen failed (exit code $LASTEXITCODE)" }
 
 $ready = $false
 for ($i = 0; $i -lt 20; $i++) {
