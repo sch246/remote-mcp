@@ -38,6 +38,57 @@ Bot / Shell ──▶ rmcp.py (CLI) ══ SSH stdio ══▶ Jump rmcp.py ═�
 
 ---
 
+## Copy-Paste One-Liners by Scenario (No Installer Script, Python 3.10+ Only)
+
+Instead of opaque `curl | bash` / `irm | iex` installer scripts, every step is an explicit one-liner downloading the single-file `rmcp.py` (swap `raw.githubusercontent.com/sch246/remote-mcp/main/rmcp.py` with `cdn.jsdelivr.net/gh/sch246/remote-mcp@main/rmcp.py` if GitHub Raw is slow).
+
+### 1. Persistent Install + Start Listener & Print Token
+
+- **Linux / macOS**:
+  ```bash
+  mkdir -p ~/.rmcp && curl -fsSL --connect-timeout 10 --max-time 30 "https://raw.githubusercontent.com/sch246/remote-mcp/main/rmcp.py" -o ~/.rmcp/rmcp.py && chmod +x ~/.rmcp/rmcp.py && python3 ~/.rmcp/rmcp.py :listen --port 7777 --daemon
+  ```
+- **Windows (PowerShell)** (minimized taskbar console without stealing focus, zero flashing command windows, never auto-restarts on manual close):
+  ```powershell
+  New-Item -ItemType Directory -Force "$HOME\.rmcp" | Out-Null; curl.exe -fSL --connect-timeout 10 --max-time 30 "https://cdn.jsdelivr.net/gh/sch246/remote-mcp@main/rmcp.py" -o "$HOME\.rmcp\rmcp.py"; if ($LASTEXITCODE -eq 0) { python "$HOME\.rmcp\rmcp.py" :listen --port 7777 --daemon --visible }
+  ```
+
+### 2. Outbound Reverse Tunnel to a Hub (with One-Way `dial_token`)
+
+Mint a one-way `dial_token` on your Hub first (restricted to `/reverse/poll` & `/reverse/reply` — returns `403` on `/route`, `/exec`, `/env`, `/upload`, `/shutdown`):
+```bash
+rmcp :dial-token add                  # generate a new one-way dial_token
+rmcp :dial-token rotate-from-admin    # demote current agent.token to one-way dial_token & mint a fresh admin token
+```
+
+Then run on the target machine:
+- **Linux / macOS** (with boot autostart):
+  ```bash
+  mkdir -p ~/.rmcp && curl -fsSL --connect-timeout 10 --max-time 30 "https://raw.githubusercontent.com/sch246/remote-mcp/main/rmcp.py" -o ~/.rmcp/rmcp.py && python3 ~/.rmcp/rmcp.py :dial http://<hub>:7777 --token "<DIAL_TOKEN>" --alias my-box --daemon && python3 ~/.rmcp/rmcp.py :autostart on --dial http://<hub>:7777 --token "<DIAL_TOKEN>" --alias my-box --local
+  ```
+- **Windows (PowerShell)** (minimized taskbar console + boot autostart):
+  ```powershell
+  New-Item -ItemType Directory -Force "$HOME\.rmcp" | Out-Null; curl.exe -fSL --connect-timeout 10 --max-time 30 "https://cdn.jsdelivr.net/gh/sch246/remote-mcp@main/rmcp.py" -o "$HOME\.rmcp\rmcp.py"; if ($LASTEXITCODE -eq 0) { python "$HOME\.rmcp\rmcp.py" :dial http://<hub>:7777 --token "<DIAL_TOKEN>" --alias my-win --daemon --visible; python "$HOME\.rmcp\rmcp.py" :autostart on --dial http://<hub>:7777 --token "<DIAL_TOKEN>" --alias my-win --local }
+  ```
+
+### 3. Temporary Foreground Mode (Auto-Cleaned on Exit / `Ctrl+C`, No Autostart)
+
+- **Linux / macOS (ephemeral listener & token)**:
+  ```bash
+  TMPD=$(mktemp -d) && trap 'rm -rf "$TMPD"' EXIT && curl -fsSL --connect-timeout 10 --max-time 30 "https://raw.githubusercontent.com/sch246/remote-mcp/main/rmcp.py" -o "$TMPD/rmcp.py" && RMCP_STATE_DIR="$TMPD/state" python3 "$TMPD/rmcp.py" :listen --port 7777
+  ```
+- **Windows (PowerShell) (ephemeral reverse connection)**:
+  ```powershell
+  $d = Join-Path $env:TEMP "rmcp-tmp"; New-Item -ItemType Directory -Force $d | Out-Null; curl.exe -fSL --connect-timeout 10 --max-time 30 "https://cdn.jsdelivr.net/gh/sch246/remote-mcp@main/rmcp.py" -o "$d\rmcp.py"; $env:RMCP_STATE_DIR = "$d\state"; try { python "$d\rmcp.py" :dial http://<hub>:7777 --token "<DIAL_TOKEN>" --alias temp-win } finally { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $d }
+  ```
+
+### 4. Disable & Uninstall
+
+- **Linux / macOS**: `python3 ~/.rmcp/rmcp.py :autostart off --local 2>/dev/null; rm -rf ~/.rmcp ~/.local/bin/rmcp`
+- **Windows (PowerShell)**: `python "$HOME\.rmcp\rmcp.py" :autostart off --local; Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$HOME\.rmcp"`
+
+---
+
 ## `rmcp.py` Quick Start (Single file, Python 3.10+ stdlib only)
 
 ### 1. Connect Nodes & Build a Multi-Hop Mesh
@@ -117,9 +168,10 @@ python rmcp.py :repl nat-pc                   # or simply run `python rmcp.py` i
 | `:use <target>` (`:to <target>`) | Probe reachability and switch active target (`:use self` for local) |
 | `:upgrade [target\|--all] [--ports 7778,7779,7780] [--force]` | Blue-Green self-upgrade + primary port reclaim (verifies Green before stopping Blue) |
 | `:relay [status\|off\|peers\|private\|<CIDR,...>] [--ports ...] [--local]` | Inspect or configure 2-tier stranger zero-knowledge blind relay policy |
-| `:listen [--port 7777] [--token T] [--allow-relay ...] [--standby-if-busy] [--daemon] [--watchdog]` | Run encrypted HTTP router + reverse-tunnel hub |
-| `:dial <hub_url> --token <T> [--alias A] [--daemon] [--watchdog]` | Dial outbound reverse long-polling tunnel into a hub |
-| `:autostart [status\|on\|off] [--port P] [--dial URL --token T] [--local]` | Configure boot autostart on active target (or `--local`) |
+| `:listen [--port 7777] [--token T] [--dial-token T1,T2] [--allow-relay ...] [--standby-if-busy] [--daemon] [--visible] [--watchdog]` | Run encrypted HTTP router + reverse-tunnel hub |
+| `:dial-token [status\|add [T]\|remove <T>\|rotate-from-admin]` | Manage one-way reverse-dial tokens (restricted to `/reverse/poll` & `/reverse/reply`) |
+| `:dial <hub_url> --token <T> [--alias A] [--daemon] [--visible] [--watchdog]` | Dial outbound reverse long-polling tunnel into a hub |
+| `:autostart [status\|on\|off] [--port P] [--dial URL --token T] [--hidden] [--local]` | Configure boot autostart on active target (Windows: minimized visible taskbar window by default) |
 | `:ping [target]` / `:env [target]` | Probe hop path / inspect OS, shells, Python, and disk |
 | `:pwd` / `:cd <dir>` | Show or change persistent working directory for active target |
 | `:read` / `:write` / `:edit` | Read, atomically write, or replace unique text on remote files (≤ 8 MiB) |

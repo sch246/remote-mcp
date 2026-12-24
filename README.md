@@ -35,41 +35,64 @@ Bot / 终端 ──▶ rmcp.py (CLI) ══ SSH stdio ══▶ 跳板机 rmcp.p
 
 ---
 
-## 一键安装 / 临时连接 / 卸载（仅需 Python 3.10+）
+## 分场景单行命令（无需安装脚本，仅需 Python 3.10+）
 
-仓库根目录提供 [install.sh](install.sh)（Linux/macOS）与 [install.ps1](install.ps1)（Windows PowerShell）：
+不提供 `curl | bash` / `irm | iex` 黑盒安装脚本——直接用明文单行命令下载单文件 `rmcp.py` 并按需运行，每一步都透明可控。
 
+> **下载地址说明**：默认使用 GitHub Raw（`https://raw.githubusercontent.com/sch246/remote-mcp/main/rmcp.py`）；如果国内直连较慢或超时，直接把地址替换成 jsDelivr CDN：`https://cdn.jsdelivr.net/gh/sch246/remote-mcp@main/rmcp.py`。
+
+### 场景 1：正式安装 + 启动监听并返回 token
+
+- **Linux / macOS**：
+  ```bash
+  mkdir -p ~/.rmcp && curl -fsSL --connect-timeout 10 --max-time 30 "https://raw.githubusercontent.com/sch246/remote-mcp/main/rmcp.py" -o ~/.rmcp/rmcp.py && chmod +x ~/.rmcp/rmcp.py && python3 ~/.rmcp/rmcp.py :listen --port 7777 --daemon
+  ```
+- **Windows (PowerShell)**（最小化挂在任务栏、不抢焦点、执行命令不弹黑框，点 `×` 或任务管理器结束绝不自动复活）：
+  ```powershell
+  New-Item -ItemType Directory -Force "$HOME\.rmcp" | Out-Null; curl.exe -fSL --connect-timeout 10 --max-time 30 "https://cdn.jsdelivr.net/gh/sch246/remote-mcp@main/rmcp.py" -o "$HOME\.rmcp\rmcp.py"; if ($LASTEXITCODE -eq 0) { python "$HOME\.rmcp\rmcp.py" :listen --port 7777 --daemon --visible }
+  ```
+  > 需要开机自启时追加：`python3 ~/.rmcp/rmcp.py :autostart on --port 7777 --local`（Windows 换 `python "$HOME\.rmcp\rmcp.py"`）。
+
+### 场景 2：反向连回指定 Hub（推荐配合单向 `dial_token`）
+
+先在 Hub 端签发仅允许反向注册、**无法反向控制 Hub** 的单向 token（或将旧 admin token 降级为单向 token）：
 ```bash
-# 1) 正式安装（下载最新版 rmcp.py 到 ~/.rmcp、加入 PATH、启动监听并返回 token 与连接命令）
-curl -fsSL https://raw.githubusercontent.com/sch246/remote-mcp/main/install.sh | bash
-
-# 2) 临时连接（前台可见运行、状态隔离在临时目录，Ctrl+C 退出即自动清理，不留自启）
-curl -fsSL https://raw.githubusercontent.com/sch246/remote-mcp/main/install.sh | bash -s -- --temp
-
-# 3) 反向连回指定 Hub（强烈推荐在 Hub 上用 `:dial-token add` 签发单向 dial_token，防止被控机反向操控 Hub）
-curl -fsSL https://raw.githubusercontent.com/sch246/remote-mcp/main/install.sh | bash -s -- \
-  --dial http://<hub>:7777 --token <DIAL_TOKEN> --alias my-box --autostart
-
-# 4) 一键卸载（保留配置；加 --purge 可同时清空状态目录）
-curl -fsSL https://raw.githubusercontent.com/sch246/remote-mcp/main/install.sh | bash -s -- --uninstall
+rmcp :dial-token add                  # 签发新的单向 dial_token
+rmcp :dial-token rotate-from-admin    # 将当前 agent.token 降级为单向 dial_token 并签发新管理 token
 ```
 
-Windows PowerShell（默认以**任务栏最小化、不抢焦点**的可见窗口运行，执行命令不弹黑框，点窗口 `×` / 任务管理器结束任务均不会自动复活）：
+再在目标机执行一条单行命令（无须公网 IP / 入站端口）：
+- **Linux / macOS**（含开机自启）：
+  ```bash
+  mkdir -p ~/.rmcp && curl -fsSL --connect-timeout 10 --max-time 30 "https://raw.githubusercontent.com/sch246/remote-mcp/main/rmcp.py" -o ~/.rmcp/rmcp.py && python3 ~/.rmcp/rmcp.py :dial http://<hub>:7777 --token "<DIAL_TOKEN>" --alias my-box --daemon && python3 ~/.rmcp/rmcp.py :autostart on --dial http://<hub>:7777 --token "<DIAL_TOKEN>" --alias my-box --local
+  ```
+- **Windows (PowerShell)**（任务栏最小化可见窗 + 开机自启）：
+  ```powershell
+  New-Item -ItemType Directory -Force "$HOME\.rmcp" | Out-Null; curl.exe -fSL --connect-timeout 10 --max-time 30 "https://cdn.jsdelivr.net/gh/sch246/remote-mcp@main/rmcp.py" -o "$HOME\.rmcp\rmcp.py"; if ($LASTEXITCODE -eq 0) { python "$HOME\.rmcp\rmcp.py" :dial http://<hub>:7777 --token "<DIAL_TOKEN>" --alias my-win --daemon --visible; python "$HOME\.rmcp\rmcp.py" :autostart on --dial http://<hub>:7777 --token "<DIAL_TOKEN>" --alias my-win --local }
+  ```
 
-```powershell
-# 正式安装 + 启动监听 + 打印 token 与连接命令
-irm https://raw.githubusercontent.com/sch246/remote-mcp/main/install.ps1 | iex
+### 场景 3：临时前台连接（关窗 / `Ctrl+C` 即停，不改自启、不留配置）
 
-# 临时前台模式（关窗口即清理退出）
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/sch246/remote-mcp/main/install.ps1))) -Temp
+- **Linux / macOS（临时监听，打印本次一次性 token）**：
+  ```bash
+  TMPD=$(mktemp -d) && trap 'rm -rf "$TMPD"' EXIT && curl -fsSL --connect-timeout 10 --max-time 30 "https://raw.githubusercontent.com/sch246/remote-mcp/main/rmcp.py" -o "$TMPD/rmcp.py" && RMCP_STATE_DIR="$TMPD/state" python3 "$TMPD/rmcp.py" :listen --port 7777
+  ```
+- **Windows (PowerShell)（临时反向连接，关窗口即退出）**：
+  ```powershell
+  $d = Join-Path $env:TEMP "rmcp-tmp"; New-Item -ItemType Directory -Force $d | Out-Null; curl.exe -fSL --connect-timeout 10 --max-time 30 "https://cdn.jsdelivr.net/gh/sch246/remote-mcp@main/rmcp.py" -o "$d\rmcp.py"; $env:RMCP_STATE_DIR = "$d\state"; try { python "$d\rmcp.py" :dial http://<hub>:7777 --token "<DIAL_TOKEN>" --alias temp-win } finally { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $d }
+  ```
 
-# 反向连回指定 Hub + 开机自启
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/sch246/remote-mcp/main/install.ps1))) `
-  -Dial http://<hub>:7777 -Token "<DIAL_TOKEN>" -Alias my-win -Autostart
+### 场景 4：停用与卸载
 
-# 一键卸载
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/sch246/remote-mcp/main/install.ps1))) -Uninstall
-```
+- **Linux / macOS**：
+  ```bash
+  python3 ~/.rmcp/rmcp.py :autostart off --local 2>/dev/null; rm -rf ~/.rmcp ~/.local/bin/rmcp
+  ```
+- **Windows (PowerShell)**（关闭任务栏里的 rmcp 窗口后执行）：
+  ```powershell
+  python "$HOME\.rmcp\rmcp.py" :autostart off --local; Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$HOME\.rmcp"
+  ```
+  > 如需一并清空历史密钥与路由状态，再删 `~/.config/remote-agent-mcp`（Windows 为 `$HOME\.config\remote-agent-mcp`）即可。
 
 ---
 
