@@ -35,6 +35,44 @@ Bot / 终端 ──▶ rmcp.py (CLI) ══ SSH stdio ══▶ 跳板机 rmcp.p
 
 ---
 
+## 一键安装 / 临时连接 / 卸载（仅需 Python 3.10+）
+
+仓库根目录提供 [install.sh](install.sh)（Linux/macOS）与 [install.ps1](install.ps1)（Windows PowerShell）：
+
+```bash
+# 1) 正式安装（下载最新版 rmcp.py 到 ~/.rmcp、加入 PATH、启动监听并返回 token 与连接命令）
+curl -fsSL https://raw.githubusercontent.com/sch246/remote-mcp/main/install.sh | bash
+
+# 2) 临时连接（前台可见运行、状态隔离在临时目录，Ctrl+C 退出即自动清理，不留自启）
+curl -fsSL https://raw.githubusercontent.com/sch246/remote-mcp/main/install.sh | bash -s -- --temp
+
+# 3) 反向连回指定 Hub（强烈推荐在 Hub 上用 `:dial-token add` 签发单向 dial_token，防止被控机反向操控 Hub）
+curl -fsSL https://raw.githubusercontent.com/sch246/remote-mcp/main/install.sh | bash -s -- \
+  --dial http://<hub>:7777 --token <DIAL_TOKEN> --alias my-box --autostart
+
+# 4) 一键卸载（保留配置；加 --purge 可同时清空状态目录）
+curl -fsSL https://raw.githubusercontent.com/sch246/remote-mcp/main/install.sh | bash -s -- --uninstall
+```
+
+Windows PowerShell（默认以**任务栏最小化、不抢焦点**的可见窗口运行，执行命令不弹黑框，点窗口 `×` / 任务管理器结束任务均不会自动复活）：
+
+```powershell
+# 正式安装 + 启动监听 + 打印 token 与连接命令
+irm https://raw.githubusercontent.com/sch246/remote-mcp/main/install.ps1 | iex
+
+# 临时前台模式（关窗口即清理退出）
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/sch246/remote-mcp/main/install.ps1))) -Temp
+
+# 反向连回指定 Hub + 开机自启
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/sch246/remote-mcp/main/install.ps1))) `
+  -Dial http://<hub>:7777 -Token "<DIAL_TOKEN>" -Alias my-win -Autostart
+
+# 一键卸载
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/sch246/remote-mcp/main/install.ps1))) -Uninstall
+```
+
+---
+
 ## `rmcp.py` 快速上手（单文件，仅依赖 Python 3.10+ 标准库）
 
 ### 1. 连接节点与组建多跳网络
@@ -114,9 +152,10 @@ python rmcp.py :repl nat-pc                   # 或在终端直接运行 python 
 | `:use <目标>`（或 `:to <目标>`） | 探测可达性并切换默认穿透目标（`:use self` 切回本机） |
 | `:upgrade [目标\|--all] [--ports 7778,7779,7780] [--force]` | 蓝绿多端口无损自升级并自动回收主端口（先连上新实例再关旧实例） |
 | `:relay [status\|off\|peers\|private\|<CIDR,...>] [--ports ...] [--local]` | 查看或配置两档陌生人零知识盲中继策略 |
-| `:listen [--port 7777] [--token T] [--allow-relay ...] [--standby-if-busy] [--daemon] [--watchdog]` | 启动加密 HTTP 路由监听 + 反向连接 Hub |
-| `:dial <hub_url> --token <T> [--alias A] [--daemon] [--watchdog]` | 主动发起反向长轮询隧道接入 Hub |
-| `:autostart [status\|on\|off] [--port P] [--dial URL --token T] [--local]` | 管理目标机（或 `--local` 本机）开机自启 |
+| `:listen [--port 7777] [--token T] [--dial-token T1,T2] [--allow-relay ...] [--standby-if-busy] [--daemon] [--visible] [--watchdog]` | 启动加密 HTTP 路由监听 + 反向连接 Hub |
+| `:dial-token [status\|add [T]\|remove <T>\|rotate-from-admin]` | 管理单向反向接入 token（仅放行 `/reverse/poll` 与 `/reverse/reply`，拒绝一切管理/执行接口） |
+| `:dial <hub_url> --token <T> [--alias A] [--daemon] [--visible] [--watchdog]` | 主动发起反向长轮询隧道接入 Hub |
+| `:autostart [status\|on\|off] [--port P] [--dial URL --token T] [--hidden] [--local]` | 管理目标机（或 `--local` 本机）开机自启（Windows 默认最小化不抢焦点可见窗口） |
 | `:ping [目标]` / `:env [目标]` | 探测路由跳数路径 / 查看目标系统、Shell、Python 与磁盘快照 |
 | `:pwd` / `:cd <目录>` | 查看或切换目标节点的持久化工作目录 |
 | `:read` / `:write` / `:edit` | 跨多跳读取、原子写入、精确替换远端文本文件（≤ 8 MiB） |

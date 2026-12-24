@@ -43,15 +43,17 @@ def run_local_exec(
             tmp_files=tmp_files,
         )
         stage = "launch"
-        proc = subprocess.Popen(
-            popen_cmd,
-            shell=use_shell,
-            cwd=workdir,
-            env=child_env,
-            stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+        popen_kwargs: dict = {
+            "shell": use_shell,
+            "cwd": workdir,
+            "env": child_env,
+            "stdin": subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+        }
+        if is_windows:
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        proc = subprocess.Popen(popen_cmd, **popen_kwargs)
         stage = "wait"
         try:
             raw_out, raw_err = proc.communicate(input=stdin_bytes, timeout=timeout)

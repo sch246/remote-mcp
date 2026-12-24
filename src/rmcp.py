@@ -60,6 +60,20 @@ SMALL_FILE_LIMIT = 8 * 1024 * 1024
 STREAM_CHUNK = 512 * 1024
 DEFAULT_TTL = 6
 CRYPTO_WINDOW_SEC = 600
+CRASH_RESTART_EXIT_CODE = 75
+_WINDOWS_SW_SHOWMINNOACTIVE = 7
+_DAEMON_AUDIT_ENABLED = False
+_CRASH_SIGNALS_POSIX: frozenset[int] = frozenset(
+    -int(sig)
+    for sig in (
+        getattr(signal, "SIGSEGV", 0),
+        getattr(signal, "SIGABRT", 0),
+        getattr(signal, "SIGBUS", 0),
+        getattr(signal, "SIGILL", 0),
+        getattr(signal, "SIGFPE", 0),
+    )
+    if sig
+)
 DEFAULT_CANDIDATE_PORTS: tuple[int, ...] = (7778, 7779, 7780)
 DEFAULT_RELAY_PORTS: tuple[int, ...] = (7777, 7778, 7779, 7780)
 PRIVATE_RELAY_CIDRS: tuple[str, ...] = (
@@ -851,6 +865,7 @@ def manage_autostart(
     dial_url: str = "",
     dial_token: str = "",
     dial_alias: str = "",
+    hidden: bool = False,
 ) -> dict:
     """Install, remove, or inspect login/boot auto-start without admin rights."""
     script_path = Path(__file__).resolve()
@@ -861,7 +876,7 @@ def manage_autostart(
         if dial_alias:
             daemon_args += f' --alias "{dial_alias}"'
     else:
-        daemon_args = f"--watchdog --host {host} --port {port}"
+        daemon_args = f"--watchdog --listen --host {host} --port {port}"
 
     if IS_WINDOWS:
         vbs = _windows_startup_vbs_path()
@@ -879,17 +894,25 @@ def manage_autostart(
             return {"installed": False, "removed": existed, "path": str(vbs)}
         if mode == "on":
             vbs.parent.mkdir(parents=True, exist_ok=True)
-            pyw = Path(sys.executable).with_name("pythonw.exe")
-            py_exe = str(pyw if pyw.exists() else Path(sys.executable))
+            if hidden:
+                pyw = Path(sys.executable).with_name("pythonw.exe")
+                py_exe = str(pyw if pyw.exists() else Path(sys.executable))
+                win_style = 0
+            else:
+                # Visible minimized console (SW_SHOWMINNOACTIVE=7): stays in taskbar without stealing focus
+                py_console = Path(sys.executable).with_name("python.exe")
+                py_exe = str(py_console if py_console.exists() else Path(sys.executable))
+                win_style = _WINDOWS_SW_SHOWMINNOACTIVE
             cmd_line = f'""{py_exe}"" ""{script_path}"" {daemon_args}'
             vbs_body = (
                 'Set WshShell = CreateObject("WScript.Shell")\r\n'
-                f'WshShell.Run "{cmd_line}", 0, False\r\n'
+                f'WshShell.Run "{cmd_line}", {win_style}, False\r\n'
             )
             vbs.write_text(vbs_body, encoding="utf-8")
             return {
                 "installed": True,
                 "method": "windows-startup-vbs",
+                "window": "hidden" if hidden else "minimized-no-activate",
                 "path": str(vbs),
                 "command": f'"{py_exe}" "{script_path}" {daemon_args}',
                 "log": str(log_path),
@@ -2046,6 +2069,84 @@ def _popen_detached(cmd_or_argv, **kwargs) -> subprocess.Popen:
     return subprocess.Popen(cmd_or_argv, start_new_session=True, **kwargs)
 
 
+def _daemon_audit_log(event: str) -> None:
+    if not _DAEMON_AUDIT_ENABLED or sys.stderr is None:
+        return
+    ts = time.strftime("%H:%M:%S")
+    with contextlib.suppress(Exception):
+        sys.stderr.write(f"[rmcp {ts}] {event}\n")
+        sys.stderr.flush()
+
+
+def _should_watchdog_restart(rc: int) -> bool:
+    """Whitelist crash-only restarts: manual stops / taskkill / SIGKILL never auto-revive."""
+    if rc == CRASH_RESTART_EXIT_CODE:
+        return True
+    if not IS_WINDOWS and rc in _CRASH_SIGNALS_POSIX:
+        return True
+    return False
+
+
+def _install_manual_shutdown_handlers(on_trigger):
+    """Capture explicit manual close signals/events (Ctrl+C, window X, SIGTERM, etc.)."""
+    fired = threading.Event()
+    cleanup_fns: list = []
+
+    def _trigger(reason: str) -> None:
+        if not fired.is_set():
+            fired.set()
+            with contextlib.suppress(Exception):
+                on_trigger(reason)
+
+    if IS_WINDOWS:
+        try:
+            import ctypes
+
+            handler_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
+            ctrl_names = {
+                0: "CTRL_C_EVENT",
+                1: "CTRL_BREAK_EVENT",
+                2: "CTRL_CLOSE_EVENT",
+                5: "CTRL_LOGOFF_EVENT",
+                6: "CTRL_SHUTDOWN_EVENT",
+            }
+
+            def _win_ctrl_handler(ctrl_type: int) -> bool:
+                name = ctrl_names.get(int(ctrl_type), f"CTRL_{ctrl_type}")
+                _trigger(name)
+                return True
+
+            cb = handler_type(_win_ctrl_handler)
+            if ctypes.windll.kernel32.SetConsoleCtrlHandler(cb, True):
+                cleanup_fns.append(
+                    lambda: ctypes.windll.kernel32.SetConsoleCtrlHandler(cb, False)
+                )
+        except Exception:
+            pass
+    else:
+        for sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
+            sig = getattr(signal, sig_name, None)
+            if sig is None:
+                continue
+            try:
+                prev = signal.getsignal(sig)
+
+                def _posix_handler(_signum, _frame, _name=sig_name):
+                    _trigger(_name)
+
+                signal.signal(sig, _posix_handler)
+                cleanup_fns.append(lambda _s=sig, _p=prev: signal.signal(_s, _p))
+            except (ValueError, OSError):
+                pass
+
+    def _uninstall() -> None:
+        for fn in reversed(cleanup_fns):
+            with contextlib.suppress(Exception):
+                fn()
+
+    return _uninstall
+
+
 def execute_local_action(action: str, params: dict, origin: dict | None = None) -> dict:
     """Execute a router envelope action on THIS machine."""
     state = load_topology_state()
@@ -2080,13 +2181,22 @@ def execute_local_action(action: str, params: dict, origin: dict | None = None) 
         return _collect_env_snapshot()
 
     if action == "exec":
-        return _run_local_exec(
+        cmd_preview = str(params.get("command", "")).replace("\r", " ").replace("\n", " ")
+        if len(cmd_preview) > 160:
+            cmd_preview = cmd_preview[:157] + "..."
+        t0 = time.monotonic()
+        res = _run_local_exec(
             command=str(params.get("command", "")),
             cwd=params.get("cwd"),
             timeout=params.get("timeout"),
             shell=params.get("shell"),
             shell_spec=params.get("shell_spec"),
         )
+        ms = int((time.monotonic() - t0) * 1000)
+        _daemon_audit_log(
+            f"exec caller={caller_label or 'local'} exit={res.get('exit_code')} ({ms}ms): {cmd_preview}"
+        )
+        return res
 
     if action == "cd":
         base = Path(params.get("cwd") or Path.cwd())
@@ -2374,6 +2484,7 @@ def execute_local_action(action: str, params: dict, origin: dict | None = None) 
             dial_url=params.get("dial_url", ""),
             dial_token=params.get("dial_token", ""),
             dial_alias=params.get("dial_alias", ""),
+            hidden=bool(params.get("hidden", False)),
         )
 
     if action == "peer_add":
@@ -4031,7 +4142,126 @@ def load_or_create_daemon_token(token_file: Path | None = None) -> str:
     tok = secrets.token_urlsafe(32)
     tf.parent.mkdir(parents=True, exist_ok=True)
     tf.write_text(tok, encoding="utf-8")
+    if not IS_WINDOWS:
+        with contextlib.suppress(OSError):
+            tf.chmod(0o600)
     return tok
+
+
+def _split_token_values(raw: str | list[str] | tuple[str, ...] | None) -> list[str]:
+    if not raw:
+        return []
+    items = [raw] if isinstance(raw, str) else list(raw)
+    out: list[str] = []
+    for item in items:
+        for line in str(item).replace(",", "\n").splitlines():
+            t = line.strip()
+            if t and not t.startswith("#") and t not in out:
+                out.append(t)
+    return out
+
+
+def get_dial_token_path(token_file: Path | None = None) -> Path:
+    return token_file if token_file is not None else (get_state_dir() / "dial.token")
+
+
+def load_dial_tokens(
+    extra: str | list[str] | tuple[str, ...] | None = None,
+    token_file: Path | None = None,
+) -> list[str]:
+    """Load one-way reverse-dial tokens (restricted to /reverse/poll & /reverse/reply)."""
+    out: list[str] = []
+
+    def _add(vals: list[str]) -> None:
+        for v in vals:
+            if v and v not in out:
+                out.append(v)
+
+    env_raw = os.environ.get("REMOTE_AGENT_DIAL_TOKEN") or os.environ.get("RMCP_DIAL_TOKEN") or ""
+    _add(_split_token_values(env_raw))
+
+    tf = get_dial_token_path(token_file)
+    if tf.exists():
+        with contextlib.suppress(OSError):
+            _add(_split_token_values(tf.read_text(encoding="utf-8")))
+
+    _add(_split_token_values(extra))
+    return out
+
+
+def save_dial_tokens(tokens: list[str], token_file: Path | None = None) -> Path:
+    tf = get_dial_token_path(token_file)
+    dedup = _split_token_values(tokens)
+    tf.parent.mkdir(parents=True, exist_ok=True)
+    body = ("\n".join(dedup) + "\n") if dedup else ""
+    tmp = tf.with_suffix(".tmp")
+    tmp.write_text(body, encoding="utf-8")
+    if not IS_WINDOWS:
+        with contextlib.suppress(OSError):
+            tmp.chmod(0o600)
+    os.replace(tmp, tf)
+    return tf
+
+
+def rotate_admin_to_dial_token() -> dict:
+    """Demote current agent.token to a one-way dial.token and mint a fresh admin agent.token."""
+    old_tok = load_or_create_daemon_token()
+    dial_list = load_dial_tokens()
+    if old_tok not in dial_list:
+        dial_list.append(old_tok)
+    dial_path = save_dial_tokens(dial_list)
+
+    new_tok = secrets.token_urlsafe(32)
+    admin_tf = get_state_dir() / "agent.token"
+    admin_tf.parent.mkdir(parents=True, exist_ok=True)
+    tmp = admin_tf.with_suffix(".tmp")
+    tmp.write_text(new_tok, encoding="utf-8")
+    if not IS_WINDOWS:
+        with contextlib.suppress(OSError):
+            tmp.chmod(0o600)
+    os.replace(tmp, admin_tf)
+
+    # Keep local loopback peer entries (e.g. local-hub -> http://127.0.0.1:7777) in sync
+    updated_local_peers: list[str] = []
+    with _STATE_LOCK:
+        topo = load_topology_state()
+        changed = False
+        for alias, peer in (topo.get("peers") or {}).items():
+            if not isinstance(peer, dict) or peer.get("type") != "http":
+                continue
+            url_s = str(peer.get("url") or "")
+            host_s = (urllib.parse.urlsplit(url_s).hostname or "").lower()
+            if host_s in ("127.0.0.1", "localhost", "::1") and peer.get("token") == old_tok:
+                peer["token"] = new_tok
+                updated_local_peers.append(alias)
+                changed = True
+        if changed:
+            save_topology_state(topo)
+
+    hosts_file = get_state_dir() / "hosts.json"
+    if hosts_file.exists():
+        with contextlib.suppress(Exception):
+            hdoc = json.loads(hosts_file.read_text(encoding="utf-8"))
+            h_changed = False
+            for h in (hdoc.get("hosts") or {}).values():
+                if not isinstance(h, dict):
+                    continue
+                host_s = (urllib.parse.urlsplit(str(h.get("url") or "")).hostname or "").lower()
+                if host_s in ("127.0.0.1", "localhost", "::1") and h.get("token") == old_tok:
+                    h["token"] = new_tok
+                    h_changed = True
+            if h_changed:
+                _atomic_write_json(hosts_file, hdoc)
+
+    return {
+        "ok": True,
+        "admin_token": new_tok,
+        "migrated_old_token": old_tok,
+        "dial_tokens": dial_list,
+        "admin_token_file": str(admin_tf),
+        "dial_token_file": str(dial_path),
+        "updated_local_peers": updated_local_peers,
+    }
 
 
 class ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
@@ -4102,12 +4332,19 @@ def _sync_listener_state() -> None:
                     lf.unlink(missing_ok=True)
 
 
-def _bind_listener_port(host: str, port: int, token: str) -> ExclusiveThreadingHTTPServer:
+def _bind_listener_port(
+    host: str,
+    port: int,
+    token: str,
+    dial_tokens: list[str] | tuple[str, ...] | None = None,
+) -> ExclusiveThreadingHTTPServer:
     p = int(port)
     with _LISTEN_LOCK:
         if p in _LISTENERS:
             return _LISTENERS[p][0]
         NodeHTTPHandler.daemon_token = token
+        if dial_tokens is not None:
+            NodeHTTPHandler.dial_tokens = tuple(_split_token_values(list(dial_tokens)))
         srv = ExclusiveThreadingHTTPServer((host, p), NodeHTTPHandler)
         t = threading.Thread(
             target=srv.serve_forever,
@@ -4276,17 +4513,34 @@ def _handle_upgrade_finalize(params: dict) -> dict:
 class NodeHTTPHandler(BaseHTTPRequestHandler):
     server_version = f"rmcp-node/{VERSION}"
     daemon_token: str = ""
+    dial_tokens: tuple[str, ...] = ()
 
     def log_message(self, fmt: str, *args) -> None:
         if sys.stderr is not None:
             with contextlib.suppress(Exception):
                 sys.stderr.write(f"[rmcp] {self.client_address[0]} - {fmt % args}\n")
 
-    def _authed(self) -> bool:
+    def _auth_context(self) -> tuple[str | None, str]:
         auth = self.headers.get("Authorization", "")
         if not auth.startswith("Bearer "):
-            return False
-        return secrets.compare_digest(auth[7:].strip(), self.daemon_token)
+            return None, ""
+        supplied = auth[7:].strip()
+        if not supplied:
+            return None, ""
+        if self.daemon_token and secrets.compare_digest(supplied, self.daemon_token):
+            return "admin", self.daemon_token
+        candidates = list(self.dial_tokens)
+        for disk_tok in load_dial_tokens():
+            if disk_tok not in candidates:
+                candidates.append(disk_tok)
+        for dt in candidates:
+            if dt and secrets.compare_digest(supplied, dt):
+                return "dial", dt
+        return None, ""
+
+    def _authed(self) -> bool:
+        role, _ = self._auth_context()
+        return role == "admin"
 
     def _read_json(self) -> dict:
         n = int(self.headers.get("Content-Length", "0") or "0")
@@ -4307,7 +4561,11 @@ class NodeHTTPHandler(BaseHTTPRequestHandler):
         if path_only == "/ping":
             self._send_json(200, execute_local_action("ping", {}))
             return
-        if not self._authed():
+        role, _ = self._auth_context()
+        if role == "dial":
+            self._send_json(403, {"error": "forbidden: dial-only token cannot access admin endpoints"})
+            return
+        if role != "admin":
             self._send_json(401, {"error": "unauthorized"})
             return
         try:
@@ -4341,7 +4599,44 @@ class NodeHTTPHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path_only = self.path.split("?", 1)[0]
-        if not self._authed():
+        role, auth_tok = self._auth_context()
+
+        # One-way dial tokens are ONLY allowed on /reverse/poll and /reverse/reply
+        if path_only in ("/reverse/poll", "/reverse/reply"):
+            if role not in ("admin", "dial"):
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            try:
+                body = self._read_json()
+                if "enc" in body:
+                    body = decrypt_obj(body["enc"], auth_tok)
+                if path_only == "/reverse/poll":
+                    sess = register_reverse_poll(body)
+                    wait_sec = min(30.0, max(0.5, float(body.get("wait_sec", 20.0))))
+                    try:
+                        item = sess.outbox.get(timeout=wait_sec)
+                        sess.last_seen = time.time()
+                        out = {"idle": False, **item}
+                    except queue.Empty:
+                        sess.last_seen = time.time()
+                        out = {"idle": True}
+                    self._send_json(200, {"enc": encrypt_obj(out, auth_tok)})
+                    return
+                ok = deliver_reverse_reply(str(body.get("req_id", "")), body.get("response") or {})
+                self._send_json(200, {"ok": ok})
+                return
+            except Exception as e:
+                self._send_json(500, {"error": f"{type(e).__name__}: {e}"})
+                return
+
+        if role == "dial":
+            self._send_json(
+                403,
+                {"error": "forbidden: dial-only token is restricted to /reverse/poll and /reverse/reply"},
+            )
+            return
+
+        if role != "admin":
             if path_only != "/route":
                 self._send_json(401, {"error": "unauthorized"})
                 return
@@ -4410,30 +4705,6 @@ class NodeHTTPHandler(BaseHTTPRequestHandler):
                     self._send_json(200, outer)
                 else:
                     self._send_json(200, resp)
-                return
-
-            if path_only == "/reverse/poll":
-                body = self._read_json()
-                if "enc" in body:
-                    body = decrypt_obj(body["enc"], self.daemon_token)
-                sess = register_reverse_poll(body)
-                wait_sec = min(30.0, max(0.5, float(body.get("wait_sec", 20.0))))
-                try:
-                    item = sess.outbox.get(timeout=wait_sec)
-                    sess.last_seen = time.time()
-                    out = {"idle": False, **item}
-                except queue.Empty:
-                    sess.last_seen = time.time()
-                    out = {"idle": True}
-                self._send_json(200, {"enc": encrypt_obj(out, self.daemon_token)})
-                return
-
-            if path_only == "/reverse/reply":
-                body = self._read_json()
-                if "enc" in body:
-                    body = decrypt_obj(body["enc"], self.daemon_token)
-                ok = deliver_reverse_reply(str(body.get("req_id", "")), body.get("response") or {})
-                self._send_json(200, {"ok": ok})
                 return
 
             if path_only == "/upload":
@@ -4516,77 +4787,118 @@ def run_http_listener(
     script_path_override: str = "",
     standby_if_busy: bool = False,
     mesh_port: int = 0,
+    dial_tokens: list[str] | str | None = None,
 ) -> None:
-    global _EFFECTIVE_SCRIPT_PATH, _LISTENER_HOST, _RUNTIME_RELAY_POLICY
+    global _EFFECTIVE_SCRIPT_PATH, _LISTENER_HOST, _RUNTIME_RELAY_POLICY, _DAEMON_AUDIT_ENABLED
+    _DAEMON_AUDIT_ENABLED = True
     if script_path_override:
         _EFFECTIVE_SCRIPT_PATH = Path(script_path_override).resolve()
     _LISTENER_HOST = host
 
-    if allow_relay or relay_ports:
-        with _STATE_LOCK:
-            topo = load_topology_state()
-            base_pol = topo.get("relay_policy")
-            eff_spec = allow_relay or (base_pol or {}).get("mode", "off")
-            if eff_spec == "cidr":
-                eff_spec = ",".join((base_pol or {}).get("cidrs") or PRIVATE_RELAY_CIDRS)
-            pol = parse_relay_spec(eff_spec, ports_raw=relay_ports or None, base=base_pol)
-            _RUNTIME_RELAY_POLICY = pol
-            topo["relay_policy"] = pol
-            save_topology_state(topo)
+    stop_event = threading.Event()
+    manual_reason: list[str] = []
 
-    tok = token or load_or_create_daemon_token()
-    NodeHTTPHandler.daemon_token = tok
+    def _on_manual_close(reason: str) -> None:
+        manual_reason.append(reason)
+        stop_event.set()
+        for lp in get_active_listen_ports():
+            with contextlib.suppress(Exception):
+                _close_listener_port(lp)
 
+    uninstall_handlers = _install_manual_shutdown_handlers(_on_manual_close)
     try:
-        _bind_listener_port(host, port, tok)
-    except OSError:
-        if not standby_if_busy or not _probe_local_listener_alive(port):
-            raise
+        if allow_relay or relay_ports:
+            with _STATE_LOCK:
+                topo = load_topology_state()
+                base_pol = topo.get("relay_policy")
+                eff_spec = allow_relay or (base_pol or {}).get("mode", "off")
+                if eff_spec == "cidr":
+                    eff_spec = ",".join((base_pol or {}).get("cidrs") or PRIVATE_RELAY_CIDRS)
+                pol = parse_relay_spec(eff_spec, ports_raw=relay_ports or None, base=base_pol)
+                _RUNTIME_RELAY_POLICY = pol
+                topo["relay_policy"] = pol
+                save_topology_state(topo)
+
+        tok = token or load_or_create_daemon_token()
+        eff_dial_tokens = load_dial_tokens(extra=dial_tokens)
+        NodeHTTPHandler.daemon_token = tok
+        NodeHTTPHandler.dial_tokens = tuple(eff_dial_tokens)
+
+        try:
+            _bind_listener_port(host, port, tok, dial_tokens=eff_dial_tokens)
+        except OSError:
+            if not standby_if_busy or not _probe_local_listener_alive(port):
+                raise
+            if sys.stdout is not None:
+                print(
+                    f"[rmcp] port {port} already served by active instance; standing by quietly",
+                    flush=True,
+                )
+            while not stop_event.is_set():
+                stop_event.wait(5.0)
+                if stop_event.is_set():
+                    return
+                if _probe_local_listener_alive(port):
+                    continue
+                # Give any active Blue-Green fast reclaim (0.10s interval) a 3.0s head start!
+                down = True
+                for _ in range(6):
+                    if stop_event.wait(0.5):
+                        return
+                    if _probe_local_listener_alive(port):
+                        down = False
+                        break
+                if not down:
+                    continue
+                # If on-disk script was upgraded since standby started, exit so supervisor launches new file
+                if compute_code_hash(_EFFECTIVE_SCRIPT_PATH) != CODE_HASH:
+                    raise SystemExit(CRASH_RESTART_EXIT_CODE)
+                try:
+                    _bind_listener_port(host, port, tok, dial_tokens=eff_dial_tokens)
+                    break
+                except OSError:
+                    continue
+
+        state = load_router_state()
+        rpol = get_effective_relay_policy(state)
+        mesh_srv = start_mesh_gateway(port=mesh_port, host="127.0.0.1") if mesh_port > 0 else None
         if sys.stdout is not None:
             print(
-                f"[rmcp] port {port} already served by active instance; standing by quietly",
+                f"[rmcp] node={state['node_id']} alias={state['alias']} v{VERSION} ({CODE_HASH})",
                 flush=True,
             )
-        while True:
-            time.sleep(5.0)
-            if _probe_local_listener_alive(port):
-                continue
-            # Give any active Blue-Green fast reclaim (0.10s interval) a 3.0s head start!
-            down = True
-            for _ in range(6):
-                time.sleep(0.5)
-                if _probe_local_listener_alive(port):
-                    down = False
-                    break
-            if not down:
-                continue
-            # If on-disk script was upgraded since standby started, exit so supervisor launches new file
-            if compute_code_hash(_EFFECTIVE_SCRIPT_PATH) != CODE_HASH:
-                return
-            try:
-                _bind_listener_port(host, port, tok)
-                break
-            except OSError:
-                continue
-
-    state = load_router_state()
-    rpol = get_effective_relay_policy(state)
-    mesh_srv = start_mesh_gateway(port=mesh_port, host="127.0.0.1") if mesh_port > 0 else None
-    if sys.stdout is not None:
-        print(
-            f"[rmcp] node={state['node_id']} alias={state['alias']} v{VERSION} ({CODE_HASH})",
-            flush=True,
-        )
-        print(f"[rmcp] listening on http://{host}:{port} (relay={rpol['mode']})", flush=True)
-        if mesh_srv is not None:
-            print(f"[rmcp] mesh gateway on http://127.0.0.1:{mesh_port}/mesh/<node>/<service>/", flush=True)
-        print(f"[rmcp] token: {tok}", flush=True)
-    try:
-        while get_active_listen_ports():
-            time.sleep(0.5)
+            print(f"[rmcp] listening on http://{host}:{port} (relay={rpol['mode']})", flush=True)
+            if mesh_srv is not None:
+                print(f"[rmcp] mesh gateway on http://127.0.0.1:{mesh_port}/mesh/<node>/<service>/", flush=True)
+            print(f"[rmcp] token: {tok}", flush=True)
+            if eff_dial_tokens:
+                print(f"[rmcp] one-way dial_tokens configured: {len(eff_dial_tokens)}", flush=True)
+        try:
+            while not stop_event.is_set() and get_active_listen_ports():
+                stop_event.wait(0.5)
+        except KeyboardInterrupt:
+            manual_reason.append("KeyboardInterrupt")
+        finally:
+            for lp in get_active_listen_ports():
+                _close_listener_port(lp)
+            if manual_reason and sys.stderr is not None:
+                with contextlib.suppress(Exception):
+                    sys.stderr.write(
+                        f"[rmcp] manual shutdown ({manual_reason[0]}); exiting cleanly without restart\n"
+                    )
+                    sys.stderr.flush()
+    except SystemExit:
+        raise
     except KeyboardInterrupt:
         for lp in get_active_listen_ports():
             _close_listener_port(lp)
+    except Exception:
+        if sys.stderr is not None:
+            with contextlib.suppress(Exception):
+                traceback.print_exc(file=sys.stderr)
+        raise SystemExit(CRASH_RESTART_EXIT_CODE)
+    finally:
+        uninstall_handlers()
 
 
 # ---------------------------------------------------------------------------
@@ -4600,6 +4912,8 @@ def run_reverse_client(
     poll_wait: float = 20.0,
     stop_event: threading.Event | None = None,
 ) -> None:
+    global _DAEMON_AUDIT_ENABLED
+    _DAEMON_AUDIT_ENABLED = True
     base = hub_url.rstrip("/")
     state = load_router_state()
     my_alias = alias or state["alias"]
@@ -4607,69 +4921,140 @@ def run_reverse_client(
         state["alias"] = alias
         save_router_state(state)
 
+    eff_stop = stop_event if stop_event is not None else threading.Event()
+    manual_reason: list[str] = []
+
+    def _on_manual_close(reason: str) -> None:
+        manual_reason.append(reason)
+        eff_stop.set()
+
+    uninstall_handlers = (
+        _install_manual_shutdown_handlers(_on_manual_close) if stop_event is None else (lambda: None)
+    )
+
     backoff = 1.0
     if sys.stdout is not None:
         print(f"[rmcp-dial] node={state['node_id']} alias={my_alias} -> {base}", flush=True)
 
-    while not (stop_event and stop_event.is_set()):
-        hello = {
-            "node_id": state["node_id"],
-            "alias": my_alias,
-            "hostname": socket.gethostname(),
-            "platform": sys.platform,
-            "cwd": str(Path.cwd()),
-            "wait_sec": poll_wait,
-        }
-        code, res = _http_request_json(
-            base + "/reverse/poll",
-            "POST",
-            token,
-            {"enc": encrypt_obj(hello, token)},
-            timeout=poll_wait + 15.0,
-        )
-        if code == 200 and isinstance(res, dict) and "enc" in res:
-            backoff = 1.0
-            try:
-                msg = decrypt_obj(res["enc"], token)
-            except Exception as e:
-                if sys.stderr is not None:
-                    sys.stderr.write(f"[rmcp-dial] decrypt error: {e}\n")
-                time.sleep(2.0)
-                continue
-            if msg.get("idle"):
-                continue
-            req_id = msg.get("req_id", "")
-            env = msg.get("envelope") or {}
-            # Execute or route further in a worker thread so concurrent requests don't block!
-            def _handle_job(rid: str, job_env: dict) -> None:
-                resp = route_envelope(job_env)
-                reply_payload = {"req_id": rid, "response": resp}
-                _http_request_json(
-                    base + "/reverse/reply",
-                    "POST",
-                    token,
-                    {"enc": encrypt_obj(reply_payload, token)},
-                    timeout=30.0,
-                )
+    try:
+        while not eff_stop.is_set():
+            hello = {
+                "node_id": state["node_id"],
+                "alias": my_alias,
+                "hostname": socket.gethostname(),
+                "platform": sys.platform,
+                "cwd": str(Path.cwd()),
+                "wait_sec": poll_wait,
+            }
+            code, res = _http_request_json(
+                base + "/reverse/poll",
+                "POST",
+                token,
+                {"enc": encrypt_obj(hello, token)},
+                timeout=poll_wait + 15.0,
+            )
+            if eff_stop.is_set():
+                break
+            if code == 200 and isinstance(res, dict) and "enc" in res:
+                backoff = 1.0
+                try:
+                    msg = decrypt_obj(res["enc"], token)
+                except Exception as e:
+                    if sys.stderr is not None:
+                        sys.stderr.write(f"[rmcp-dial] decrypt error: {e}\n")
+                    eff_stop.wait(2.0)
+                    continue
+                if msg.get("idle"):
+                    continue
+                req_id = msg.get("req_id", "")
+                env = msg.get("envelope") or {}
+                # Execute or route further in a worker thread so concurrent requests don't block!
+                def _handle_job(rid: str, job_env: dict) -> None:
+                    resp = route_envelope(job_env)
+                    reply_payload = {"req_id": rid, "response": resp}
+                    _http_request_json(
+                        base + "/reverse/reply",
+                        "POST",
+                        token,
+                        {"enc": encrypt_obj(reply_payload, token)},
+                        timeout=30.0,
+                    )
 
-            threading.Thread(target=_handle_job, args=(req_id, env), daemon=True).start()
-        else:
-            if sys.stderr is not None:
-                sys.stderr.write(f"[rmcp-dial] poll HTTP {code}: {res}; retry in {backoff:.1f}s\n")
-            time.sleep(backoff)
-            backoff = min(30.0, backoff * 1.8)
+                threading.Thread(target=_handle_job, args=(req_id, env), daemon=True).start()
+            else:
+                if sys.stderr is not None:
+                    sys.stderr.write(f"[rmcp-dial] poll HTTP {code}: {res}; retry in {backoff:.1f}s\n")
+                eff_stop.wait(backoff)
+                backoff = min(30.0, backoff * 1.8)
+    except KeyboardInterrupt:
+        manual_reason.append("KeyboardInterrupt")
+    except SystemExit:
+        raise
+    except Exception:
+        if sys.stderr is not None:
+            with contextlib.suppress(Exception):
+                traceback.print_exc(file=sys.stderr)
+        raise SystemExit(CRASH_RESTART_EXIT_CODE)
+    finally:
+        uninstall_handlers()
+        if manual_reason and sys.stderr is not None:
+            with contextlib.suppress(Exception):
+                sys.stderr.write(
+                    f"[rmcp-dial] manual shutdown ({manual_reason[0]}); exiting cleanly without restart\n"
+                )
+                sys.stderr.flush()
 
 
 def run_watchdog(child_args: list[str]) -> None:
-    """Supervisor loop: auto-restarts listener/dialer child if it crashes."""
+    """Supervisor loop: restarts child ONLY on genuine crash codes, never on manual close."""
     script = str(Path(__file__).resolve())
-    while True:
-        proc = subprocess.Popen([sys.executable, script, *child_args])
-        rc = proc.wait()
-        if rc == 0:
-            # Clean shutdown requested (e.g. /shutdown)
-            break
-        time.sleep(2.0)
+    manual_stop = threading.Event()
+    active_proc: list[subprocess.Popen | None] = [None]
+
+    def _on_manual_close(reason: str) -> None:
+        manual_stop.set()
+        proc = active_proc[0]
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+        if sys.stderr is not None:
+            with contextlib.suppress(Exception):
+                sys.stderr.write(f"[rmcp-watchdog] manual close ({reason}); stopping without restart\n")
+                sys.stderr.flush()
+
+    uninstall_handlers = _install_manual_shutdown_handlers(_on_manual_close)
+    try:
+        while not manual_stop.is_set():
+            proc = subprocess.Popen([sys.executable, script, *child_args])
+            active_proc[0] = proc
+            rc = proc.wait()
+            active_proc[0] = None
+            if manual_stop.is_set():
+                break
+            if not _should_watchdog_restart(rc):
+                if rc != 0 and sys.stderr is not None:
+                    with contextlib.suppress(Exception):
+                        sys.stderr.write(
+                            f"[rmcp-watchdog] child exited with code {rc} (manual stop / non-crash); not restarting\n"
+                        )
+                        sys.stderr.flush()
+                break
+            if sys.stderr is not None:
+                with contextlib.suppress(Exception):
+                    sys.stderr.write(
+                        f"[rmcp-watchdog] child crashed (code {rc}); restarting in 2.0s\n"
+                    )
+                    sys.stderr.flush()
+            if manual_stop.wait(2.0):
+                break
+    except KeyboardInterrupt:
+        manual_stop.set()
+        proc = active_proc[0]
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+    finally:
+        uninstall_handlers()
 
 
 def run_stdio_hop() -> int:
@@ -4753,6 +5138,7 @@ _MGMT_COMMANDS = {
     "disconnect",
     "rm",
     "dial",
+    "dial-token",
     "listen",
     "relay",
     "upgrade",
@@ -4818,10 +5204,30 @@ def _resolve_active_target(explicit_to: str, state: dict) -> str:
     return "self"
 
 
-def _spawn_detached_self(child_args: list[str], log_path: Path) -> int:
+def _spawn_detached_self(child_args: list[str], log_path: Path, visible: bool = False) -> int:
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_f = open(log_path, "ab", buffering=0)  # noqa: SIM115
     exe = sys.executable
+    if IS_WINDOWS and visible:
+        # Visible minimized console window in taskbar without stealing foreground focus
+        py_console = Path(exe).with_name("python.exe")
+        if py_console.exists():
+            exe = str(py_console)
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
+        si.wShowWindow = _WINDOWS_SW_SHOWMINNOACTIVE
+        flags = (
+            getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        )
+        proc = subprocess.Popen(
+            [exe, str(Path(__file__).resolve()), *child_args],
+            startupinfo=si,
+            creationflags=flags,
+            close_fds=True,
+        )
+        return proc.pid
+
+    log_f = open(log_path, "ab", buffering=0)  # noqa: SIM115
     if IS_WINDOWS:
         pyw = Path(exe).with_name("pythonw.exe")
         if pyw.exists():
@@ -5364,15 +5770,18 @@ Mesh & Routing Commands:
                                           Blue-Green upgrade remote node(s) & reclaim primary port
 
 Daemon, Blind Relay & Self-Healing Commands (for SSH-less / NAT hosts):
-  :listen [--port 7777] [--host 0.0.0.0] [--token T] [--allow-relay <off|peers|private|CIDR,...>]
-          [--relay-ports 7777,7778,7779,7780] [--daemon] [--watchdog]
+  :listen [--port 7777] [--host 0.0.0.0] [--token T] [--dial-token T1,T2]
+          [--allow-relay <off|peers|private|CIDR,...>] [--relay-ports 7777,7778,7779,7780]
+          [--daemon] [--visible] [--watchdog]
                                           Listen as encrypted HTTP node + hub + optional blind relay
+  :dial-token [status|add [T]|remove <T>|rotate-from-admin]
+                                          Manage one-way reverse-dial tokens (restricted to /reverse/*)
   :relay [status|off|peers|private|<CIDR,...>] [--ports 7777,7778,7779,7780] [--local]
                                           Inspect or update 2-tier stranger blind-relay policy
-  :dial <hub_url> --token <T> [--alias A] [--daemon] [--watchdog]
+  :dial <hub_url> --token <T> [--alias A] [--daemon] [--visible] [--watchdog]
                                           Dial outbound reverse connection to a hub (no inbound port!)
-  :autostart [status|on|off] [--port 7777] [--dial <url> --token <T>] [--local]
-                                          Configure boot auto-start + watchdog on target (or --local)
+  :autostart [status|on|off] [--port 7777] [--dial <url> --token <T>] [--hidden] [--local]
+                                          Configure boot auto-start on target (Windows: minimized visible window by default)
 
 Remote File & Process Commands (work across arbitrary multi-hop chains):
   :pwd                                    Show tracked working directory for active target
@@ -5658,8 +6067,68 @@ def _handle_mgmt_command(
         }
         if show_tok:
             info_doc["token"] = load_or_create_daemon_token()
+            dtoks = load_dial_tokens()
+            if dtoks:
+                info_doc["dial_tokens"] = dtoks
         print(json.dumps(info_doc, indent=2, ensure_ascii=False))
         return 0
+
+    if cmd == "dial-token":
+        sub = (args[0].lower() if args else "status")
+        if sub == "status":
+            dtoks = load_dial_tokens()
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "file": str(get_dial_token_path()),
+                        "count": len(dtoks),
+                        "dial_tokens": dtoks,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        if sub == "add":
+            new_tok = args[1].strip() if len(args) > 1 and args[1].strip() else secrets.token_urlsafe(32)
+            cur = load_dial_tokens()
+            added = new_tok not in cur
+            if added:
+                cur.append(new_tok)
+                save_dial_tokens(cur)
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "added": added,
+                        "token": new_tok,
+                        "count": len(cur),
+                        "file": str(get_dial_token_path()),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        if sub in ("remove", "rm", "del"):
+            if len(args) < 2 or not args[1].strip():
+                sys.stderr.write("Usage: rmcp :dial-token remove <token>\n")
+                return 2
+            rem_tok = args[1].strip()
+            cur = load_dial_tokens()
+            kept = [t for t in cur if t != rem_tok]
+            removed = len(kept) != len(cur)
+            if removed:
+                save_dial_tokens(kept)
+            print(json.dumps({"ok": True, "removed": removed, "count": len(kept)}, indent=2, ensure_ascii=False))
+            return 0
+        if sub == "rotate-from-admin":
+            res = rotate_admin_to_dial_token()
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        sys.stderr.write("Usage: rmcp :dial-token [status|add [token]|remove <token>|rotate-from-admin]\n")
+        return 2
 
     if cmd == "sessions":
         clear_cur, _, args = _pop_flag(args, "--clear", False)
@@ -5868,11 +6337,18 @@ def _handle_mgmt_command(
 
     if cmd == "listen":
         is_daemon, _, args = _pop_flag(args, "--daemon", False)
+        is_visible, _, args = _pop_flag(args, "--visible", False)
         is_wd, _, args = _pop_flag(args, "--watchdog", False)
         standby_busy, _, args = _pop_flag(args, "--standby-if-busy", False)
         _, host_s, args = _pop_flag(args, "--host", True)
         _, port_s, args = _pop_flag(args, "--port", True)
         _, tok_s, args = _pop_flag(args, "--token", True)
+        dial_toks_cli: list[str] = []
+        while True:
+            has_dt, dt_val, args = _pop_flag(args, "--dial-token", True)
+            if not has_dt:
+                break
+            dial_toks_cli.extend(_split_token_values(dt_val))
         _, alias_s, args = _pop_flag(args, "--alias", True)
         _, allow_relay_s, args = _pop_flag(args, "--allow-relay", True)
         _, relay_ports_s, args = _pop_flag(args, "--relay-ports", True)
@@ -5890,7 +6366,11 @@ def _handle_mgmt_command(
                 topo = load_topology_state()
                 topo["alias"] = alias_s
                 save_topology_state(topo)
-        child_args = ["--listen", "--host", host, "--port", str(port), "--token", tok]
+        child_args = ["--listen", "--host", host, "--port", str(port)]
+        if tok_s:
+            child_args.extend(["--token", tok_s])
+        if dial_toks_cli:
+            child_args.extend(["--dial-token", ",".join(dial_toks_cli)])
         if allow_relay_s:
             child_args.extend(["--allow-relay", allow_relay_s])
         if relay_ports_s:
@@ -5905,7 +6385,8 @@ def _handle_mgmt_command(
             child_args = ["--watchdog", *child_args]
         if is_daemon:
             log_p = get_state_dir() / f"listen-{port}.log"
-            pid = _spawn_detached_self(child_args, log_p)
+            pid = _spawn_detached_self(child_args, log_p, visible=is_visible)
+            eff_dtoks = load_dial_tokens(extra=dial_toks_cli)
             out_doc: dict = {
                 "ok": True,
                 "pid": pid,
@@ -5915,6 +6396,10 @@ def _handle_mgmt_command(
                 "code_hash": CODE_HASH,
                 "log": str(log_p),
             }
+            if eff_dtoks:
+                out_doc["dial_tokens_count"] = len(eff_dtoks)
+            if is_visible:
+                out_doc["window"] = "minimized-no-activate" if IS_WINDOWS else "daemon"
             if allow_relay_s:
                 out_doc["allow_relay"] = allow_relay_s
             print(json.dumps(out_doc, indent=2, ensure_ascii=False))
@@ -5931,6 +6416,7 @@ def _handle_mgmt_command(
                 script_path_override=script_override_s,
                 standby_if_busy=standby_busy,
                 mesh_port=mesh_port,
+                dial_tokens=dial_toks_cli,
             )
         return 0
 
@@ -5968,12 +6454,13 @@ def _handle_mgmt_command(
 
     if cmd == "dial":
         is_daemon, _, args = _pop_flag(args, "--daemon", False)
+        is_visible, _, args = _pop_flag(args, "--visible", False)
         is_wd, _, args = _pop_flag(args, "--watchdog", False)
         _, tok_s, args = _pop_flag(args, "--token", True)
         _, alias_s, args = _pop_flag(args, "--alias", True)
         _, via_hop, args = _pop_flag(args, "--via", True)
         if not args or not tok_s:
-            sys.stderr.write("Usage: rmcp :dial <hub_url> --token <token> [--alias <name>] [--daemon] [--watchdog]\n")
+            sys.stderr.write("Usage: rmcp :dial <hub_url> --token <token> [--alias <name>] [--daemon] [--visible] [--watchdog]\n")
             return 2
         hub_url = args[0]
         child_args = ["--dial", hub_url, "--token", tok_s]
@@ -5993,14 +6480,11 @@ def _handle_mgmt_command(
             return 0
         if is_daemon:
             log_p = get_state_dir() / "dial.log"
-            pid = _spawn_detached_self(child_args, log_p)
-            print(
-                json.dumps(
-                    {"ok": True, "pid": pid, "hub": hub_url, "alias": alias_s or state["alias"], "log": str(log_p)},
-                    indent=2,
-                    ensure_ascii=False,
-                )
-            )
+            pid = _spawn_detached_self(child_args, log_p, visible=is_visible)
+            out_dial = {"ok": True, "pid": pid, "hub": hub_url, "alias": alias_s or state["alias"], "log": str(log_p)}
+            if is_visible:
+                out_dial["window"] = "minimized-no-activate" if IS_WINDOWS else "daemon"
+            print(json.dumps(out_dial, indent=2, ensure_ascii=False))
             return 0
         if is_wd:
             run_watchdog(child_args[1:])
@@ -6036,6 +6520,7 @@ def _handle_mgmt_command(
         _, dial_s, args = _pop_flag(args, "--dial", True)
         _, tok_s, args = _pop_flag(args, "--token", True)
         _, alias_s, args = _pop_flag(args, "--alias", True)
+        is_hidden, _, args = _pop_flag(args, "--hidden", False)
         mode = args[0] if args else "status"
         resp = send_action(
             target,
@@ -6047,6 +6532,7 @@ def _handle_mgmt_command(
                 "dial_url": dial_s,
                 "dial_token": tok_s,
                 "dial_alias": alias_s,
+                "hidden": is_hidden,
             },
         )
         if not resp.get("ok"):
