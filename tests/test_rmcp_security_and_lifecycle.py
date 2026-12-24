@@ -265,6 +265,37 @@ class TestOneWayDialTokenAndLifecycle(unittest.TestCase):
         expected_flag = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         self.assertEqual(captured.get("creationflags"), expected_flag)
 
+    def test_windows_autostart_vbs_escapes_all_quotes_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rmcp-vbs-") as td:
+            vbs_path = Path(td) / "remote-mcp-node.vbs"
+            with (
+                mock.patch.object(rmcp, "IS_WINDOWS", True),
+                mock.patch.object(rmcp, "_windows_startup_vbs_path", return_value=vbs_path),
+            ):
+                res = rmcp.manage_autostart(
+                    mode="on",
+                    dial_url="http://example.invalid:7777",
+                    dial_token="tok-abc-123",
+                    dial_alias="win-box",
+                )
+            self.assertTrue(res["installed"])
+            self.assertEqual(res["window"], "minimized-no-activate")
+            raw = vbs_path.read_bytes()
+            self.assertNotIn(b"\r\r\n", raw)
+            lines = raw.decode("utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            run_line = lines[1]
+            # Extract string literal passed to WshShell.Run "<literal>", 7, False
+            prefix = 'WshShell.Run "'
+            suffix = '", 7, False'
+            self.assertTrue(run_line.startswith(prefix) and run_line.endswith(suffix), run_line)
+            inner = run_line[len(prefix) : -len(suffix)]
+            # In VBScript every embedded double-quote must be doubled (""); removing "" leaves zero raw quotes
+            self.assertNotIn('"', inner.replace('""', ""), f"unescaped quote in VBS: {run_line}")
+            self.assertIn('--dial ""http://example.invalid:7777""', inner)
+            self.assertIn('--token ""tok-abc-123""', inner)
+            self.assertIn('--alias ""win-box""', inner)
+
 
 if __name__ == "__main__":
     unittest.main()

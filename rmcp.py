@@ -902,18 +902,19 @@ def manage_autostart(
                 py_console = Path(sys.executable).with_name("python.exe")
                 py_exe = str(py_console if py_console.exists() else Path(sys.executable))
                 win_style = _WINDOWS_SW_SHOWMINNOACTIVE
-            cmd_line = f'""{py_exe}"" ""{script_path}"" {daemon_args}'
+            raw_cmd = f'"{py_exe}" "{script_path}" {daemon_args}'
+            vbs_cmd = raw_cmd.replace('"', '""')
             vbs_body = (
                 'Set WshShell = CreateObject("WScript.Shell")\r\n'
-                f'WshShell.Run "{cmd_line}", {win_style}, False\r\n'
+                f'WshShell.Run "{vbs_cmd}", {win_style}, False\r\n'
             )
-            vbs.write_text(vbs_body, encoding="utf-8")
+            vbs.write_bytes(vbs_body.encode("utf-8"))
             return {
                 "installed": True,
                 "method": "windows-startup-vbs",
                 "window": "hidden" if hidden else "minimized-no-activate",
                 "path": str(vbs),
-                "command": f'"{py_exe}" "{script_path}" {daemon_args}',
+                "command": raw_cmd,
                 "log": str(log_path),
             }
     else:
