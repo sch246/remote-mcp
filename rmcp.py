@@ -5008,7 +5008,8 @@ def run_http_listener(
             print(f"[rmcp] listening on http://{host}:{port} (relay={rpol['mode']})", flush=True)
             if mesh_srv is not None:
                 print(f"[rmcp] mesh gateway on http://127.0.0.1:{mesh_port}/mesh/<node>/<service>/", flush=True)
-            print(f"[rmcp] token: {tok}", flush=True)
+            # Never write the admin token to stdout: daemon stdout is redirected into a world-readable log file.
+            print(f"[rmcp] admin token loaded (view with `rmcp :id --show-token`)", flush=True)
             if eff_dial_tokens:
                 print(f"[rmcp] one-way dial_tokens configured: {len(eff_dial_tokens)}", flush=True)
         try:
